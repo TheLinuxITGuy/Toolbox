@@ -89,9 +89,9 @@ Uninstalling keeps your app list and cursor themes. `make purge-user-data` also 
 
 </details>
 
-## `apps_config.csv`
+## Add your own apps
 
-On first launch the starter list is copied to `~/.config/linux-toolbox/apps_config.csv`. Edit that copy; no recompiling needed. Set `LINUX_TOOLBOX_CONFIG=/path/file.csv` to use a different file.
+On first launch the starter list is copied to `~/.config/linux-toolbox/apps_config.csv`. This file can be edited to add your own apps. Edit that copy; no recompiling needed. Set `LINUX_TOOLBOX_CONFIG=/path/file.csv` to use a different file.
 
 | Column | Meaning |
 |---|---|

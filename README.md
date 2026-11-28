@@ -1,96 +1,123 @@
-# 🧰 The Linux IT Guy Toolbox
+# The Linux IT Guy Toolbox
 
-![GitHub Release](https://img.shields.io/github/v/release/TheLinuxITGuy/Toolbox?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
-![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/TheLinuxITGuy/Toolbox/total?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
+A small, fast GUI for Arch, Debian/Ubuntu and Fedora. Pick apps to install or remove, cursor themes and system updates, put them in a queue, then run the whole queue at once. You only have to enter your password once per run.
 
-A fast Rust desktop app for installing or removing apps, changing your mouse cursor, and running Linux admin tasks with one click.
+Written in Rust with egui/eframe (OpenGL, Wayland + X11). The command and install names stay `linux-toolbox`. The logo shown in the app is `logo.png`, embedded at build time. Source: two files, `src/main.rs` (UI) and `src/engine.rs` (everything else).
 
-![Apps](Screenshot/readme-apps-dark.png)
+## Features
 
-> [!NOTE]
-> #### Supported Distros
-> ![Static Badge](https://img.shields.io/badge/Arch-%230B0E13?style=for-the-badge&logo=arch%20linux&logoColor=%234285F4)
-> ![Static Badge](https://img.shields.io/badge/Debian-%230B0E13?style=for-the-badge&logo=debian&logoColor=%234285F4)
-> ![Static Badge](https://img.shields.io/badge/Fedora-%230B0E13?style=for-the-badge&logo=fedora&logoColor=%234285F4)
+- **Action queue.** Add Install/Remove for any app (system package or Flatpak), a cursor theme, *Update system* and *Update Flatpaks*. You can reorder items (⬆/⬇), remove them (✖) or clear the queue, then press **Apply / Run Queue**. The run panel shows each step's live state, a progress bar and a full log. *Stop after current step* lets you cancel cleanly. Steps that succeeded leave the queue; failed steps stay so you can retry them.
+- **One authentication per run.** Every privileged step goes to a single helper process started with `pkexec` (see below).
+- **Installed-state detection** runs on a background thread at startup and after each run, using `pacman -Qq`, `dpkg-query` or `rpm -qa`, plus `flatpak list`. Each row shows only the actions that make sense, and installed apps get a ⏵ Launch button.
+- **User-editable app list** (`apps_config.csv`), with *Edit* and *Reload* buttons in the Apps tab.
+- **Cursor themes.** Bibata Modern Classic and Bibata Modern Ice are built in, and every cursor theme already on the system is listed too. You can queue a theme or apply it immediately.
 
-## ✨ What It Does
+## Build & install
 
-- **Home** with three quick tasks (install apps, set up a new computer, make your battery last), your computer at a glance, and recent activity
-- **Apps** to install native packages and Flatpaks, or remove any installed app (native, Flatpak, or snap) that shows up in your app menu, with a floating queue pill when items are staged
-- **Recipes** for one-click admin playbooks (updates, Bluetooth, TLP, Powertop, and more)
-- **Cursor** to apply a Bibata theme or the KDE Plasma cursor on GNOME or Omarchy (Hyprland) immediately, or stage it with app installs and removes
-- **System** page with live processor, memory, and storage details
-- **Blue** by default, with Green, Orange, Teal, and a white Light skin picked from the swatches in the top bar
-- Works across multiple distros
+You need Rust ≥ 1.87 ([rustup](https://rustup.rs) recommended), a C linker, polkit (`pkexec`), plus `curl` and `xz` to download cursor themes. Flatpak is installed automatically the first time you queue a Flatpak.
 
-## 🚀 Quick Start
+| Distro | Dependencies |
+|---|---|
+| Arch | `sudo pacman -S --needed rustup base-devel polkit curl xz && rustup default stable` |
+| Debian / Ubuntu / Pop!_OS | `sudo apt install build-essential pkexec curl xz-utils` + rustup (distro `cargo` is often too old for edition 2024) |
+| Fedora | `sudo dnf install rust cargo gcc polkit curl xz` |
 
-```bash
-git clone https://github.com/TheLinuxITGuy/Toolbox.git
-cd Toolbox
-cargo build --release
-./target/release/linux-it-guy-toolbox
-```
-
-Releases can be found on the [GitHub Releases](https://github.com/TheLinuxITGuy/Toolbox/releases) page.
-
-If your distribution's `rustc`/`cargo` is older than 1.92:
+Then, the same steps on every distro:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-. "$HOME/.cargo/env"
+make                 # build as your normal user
+sudo make install    # /usr/local + polkit policy + .desktop + icon
 ```
 
-## 📖 Usage
+The app now appears in your application menu as **TLIG Toolbox** and runs without a terminal.
 
-1. Use the tabs along the top: **Home**, **Apps**, **Recipes**, **Cursor**, or **System**
-2. On **Apps**, switch **Install** or **Uninstall**, then stage what you need. **Uninstall** lists every app with a launcher, including ones your distro preinstalled. On Debian and Ubuntu, Toolbox won't remove an app if apt would also have to remove other packages that depend on it, such as your desktop's metapackage
-3. On **Recipes**, stage the playbooks you want to run
-4. On **Cursor**, **Use ... now** installs a Bibata theme or the KDE Plasma cursor if needed and sets it immediately. **Add to queue** adds that theme to the queue so it runs in one shot with installs and removes
-5. When the queue pill appears, click **Review & run**, enter your password when a queued task needs it, and follow progress in the drawer on the right (then Close when it says All done)
-
-## 🔧 Requirements
-
-**If `cargo build --release` fails, your distribution might be missing git or GUI build packages (xcb, xkbcommon, OpenSSL, and similar).**
-
-### Arch
 ```bash
-sudo pacman -Syu git rust cargo
+sudo make uninstall      # removes binary, .desktop, icon, polkit policy
+make purge-user-data     # optional: also removes ~/.config/linux-toolbox, its cache and the cursor env file
 ```
 
-### Linux Mint / Debian
-```bash
-sudo apt install -y git cargo rustc libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+To install for your user only, without root or the polkit policy (pkexec then shows its generic prompt), run `make install-user` / `make uninstall-user`, which install into `~/.local`. To build packages, use `DESTDIR=` and `PREFIX=`.
+
+Run the tests with `make test` or `cargo test -- --include-ignored`; the ignored test downloads a real Bibata archive into a temp directory.
+
+## `apps_config.csv`
+
+On first launch the starter list is copied to `~/.config/linux-toolbox/apps_config.csv`. Edit that copy; no recompiling needed. Set `LINUX_TOOLBOX_CONFIG=/path/file.csv` to use a different file.
+
+| Column | Meaning |
+|---|---|
+| `Category` | Group heading (empty → "Other") |
+| `Label` | Display name (**required**) |
+| `Package Name` | Native package(s), space-separated. `arch:`/`debian:`/`fedora:` prefixes override the unprefixed tokens on that distro; `fedora:-` = not available on Fedora |
+| `Flatpak ID` | Flathub app ID |
+| `Exec Name` | Command run by the Launch button for the native package |
+| `Notes` | Shown next to the label; searchable |
+
+Header names matter but column order doesn't. Lines starting with `#` are comments. A row can fill in both `Package Name` and `Flatpak ID` to offer both sources. Names are checked against a strict character set and may not start with `-`; rows that fail are skipped and a warning goes to the log. Example:
+
+```csv
+Office Tools,LibreOffice,libreoffice arch:libreoffice-fresh,,libreoffice,
+Multimedia,OBS Studio,obs-studio,com.obsproject.Studio,obs,
 ```
 
-### Fedora
-```bash
-sudo dnf install -y git cargo rust libxcb-devel libxkbcommon-devel openssl-devel
-```
+## How it works
 
-### Silverblue / bazzite / ublue
-```bash
-rpm-ostree install -y git cargo rust libxcb-devel libxkbcommon-devel openssl-devel
-```
+### Batch privilege elevation
 
-## 📋 App Catalog
+When a run contains any privileged step, the app starts **one** process at the beginning of the run: `pkexec /usr/local/bin/linux-toolbox --privileged-helper`. You get one polkit dialog, which shows the message from the installed `io.github.linuxtoolbox.policy`. The helper stays alive for the rest of the run and takes one request per line on stdin, for example `install brave-origin htop` or `flatpak-install com.spotify.Client`. Its output streams back into the log.
 
-Apps are defined in `apps_config.csv` with columns:
-- `Category`, `Label`, `Package Name`, `Flatpak ID`, `Exec Name`, `Notes`
+The helper is deliberately narrow:
 
-Users can add applications by editing the `apps_config.csv` file.
+- It only accepts a fixed set of verbs: `install`, `remove`, `upgrade`, `flatpak-setup`, `flatpak-install`, `flatpak-remove`, `flatpak-update`.
+- It re-checks every name.
+- It builds the package-manager command lines itself and never runs a shell.
+- It refuses to start unless it is running as root.
 
-Package names, Flatpak IDs, and labels are validated before any helper script runs. Only run Toolbox from a directory you trust: `apps_config.csv` and the helper scripts beside the app (or, as a last resort, in the current working directory) are executed as your user and may call `sudo`. Brave Origin downloads a pinned installer from `dl.brave.com` and GPG-verifies it before running; a compromised vendor key would still be a full-system trust failure.
+Adjacent steps of the same kind are merged into one transaction (three queued installs → one `apt-get install a b c`). If a merged transaction fails, its items are retried one at a time, so only the item that actually broke is marked failed.
 
->[!NOTE]
-> - Some apps are better as Flatpaks on certain distros
-> - Some admin actions are distro-specific
-> - Optional packages may not be in all default repositories
+| Family | Install | Remove | Update |
+|---|---|---|---|
+| Arch | `pacman -S --needed --noconfirm` | `pacman -Rns --noconfirm` | `pacman -Syu --noconfirm` |
+| Debian | `apt-get install -y` (one `apt-get update` first) | `apt-get remove -y` | `apt-get update && apt-get full-upgrade -y` |
+| Fedora | `dnf install -y` | `dnf remove -y` | `dnf upgrade -y --refresh` |
 
-## 🎬 Video
+On Debian, apt runs with `DEBIAN_FRONTEND=noninteractive`, keeps existing config files and waits up to 120 s for the dpkg lock. On image-based Fedora (rpm-ostree), native steps are refused with a clear message; use Flatpaks there.
 
-[![Video](https://img.youtube.com/vi/PJytFBO3seM/maxresdefault.jpg)](https://youtu.be/PJytFBO3seM)
+The distro family comes from `ID`/`ID_LIKE` in `/etc/os-release`, so derivatives like Pop!_OS, Mint, Manjaro, EndeavourOS and Nobara are covered.
 
-## 💝 Sponsor
+### Flatpaks
 
-https://github.com/sponsors/TheLinuxITGuy
+The scope selector in the top bar picks between two modes:
+
+- **System-wide** (default): Flatpak steps go through the same root helper with `--system`, so they share the run's single prompt and don't trigger Flatpak's own polkit dialogs.
+- **Per-user**: Flatpak steps run as you with `--user` and need no admin rights at all.
+
+In either mode, the first Flatpak step makes sure Flatpak itself is installed (through the native package manager) and that the Flathub remote exists (`remote-add --if-not-exists`). Installs use `--or-update`, so re-queueing an installed app updates it.
+
+### Cursor themes
+
+Cursor themes never need root:
+
+1. If the theme isn't already installed in any icon directory (`~/.local/share/icons`, `~/.icons`, `$XDG_DATA_DIRS/icons`), the pinned Bibata v2.0.7 archive is downloaded with curl or wget.
+2. The archive is checked before extraction. Every entry must be under `<Theme>/`, with no absolute paths, no `..` and no symlinks pointing outside the theme.
+3. It is extracted into a staging directory and then moved into `~/.local/share/icons/<Theme>`.
+4. The theme is applied through every mechanism that exists on the system:
+   - `gsettings`: GNOME, Budgie, Pantheon, Cinnamon, MATE
+   - `plasma-apply-cursortheme`: KDE Plasma
+   - `xfconf-query`: Xfce
+   - `hyprctl setcursor` / `swaymsg seat * xcursor_theme`: live, when running under Hyprland or Sway
+5. These file-based fallbacks are also always written:
+   - `~/.local/share/icons/default/index.theme` and `~/.icons/default/index.theme` (`Inherits=`), the XCursor default for X11 and XWayland
+   - `gtk-cursor-theme-name` in GTK 3/4 `settings.ini`, editing only that key
+   - `~/.config/environment.d/zz-linux-toolbox-cursor.conf` (`XCURSOR_THEME`), which COSMIC and other Wayland sessions read at login. The `zz-` prefix makes it sort after the usual `NN-name.conf` files, so an older file such as `99-…` can't override it; any file that still would is reported in the log. The theme is also pushed into the running session (`dbus-update-activation-environment --systemd`) so newly started apps use it
+
+Running apps usually need a restart to pick up the new cursor. **COSMIC** reads the cursor theme only when the compositor starts (it has no live setting for it), so you have to log out and back in; the Cursor tab says so when the running session still shows the old theme.
+
+### Responsiveness
+
+The UI thread never blocks:
+
+- Scans, runs, downloads and the pkexec helper all live on worker threads and report back through an `mpsc` channel that triggers a repaint.
+- Child output is read from one merged stdout/stderr pipe; ANSI codes and `\r` progress redraws are cleaned up before reaching the log.
+- The log is a capped ring buffer, and only the visible rows are drawn.
+- The CSV is parsed once at startup; per-distro packages and search keys are worked out in advance, so drawing a frame copies almost no data.

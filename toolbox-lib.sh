@@ -12,6 +12,14 @@ is_valid_flatpak_id() {
     [[ "$value" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*(\.[A-Za-z0-9_][A-Za-z0-9_-]*)+$ ]]
 }
 
+# Mirrors is_snap_name in src/validate.rs.
+is_valid_snap_name() {
+    local value=${1:-}
+    [[ ${#value} -ge 1 && ${#value} -le 40 ]] || return 1
+    [[ "$value" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || return 1
+    [[ "$value" =~ [a-z] ]]
+}
+
 is_valid_exec_name() {
     is_valid_package_name "${1:-}"
 }
@@ -41,6 +49,13 @@ require_flatpak_id() {
     fi
 }
 
+require_snap_name() {
+    if ! is_valid_snap_name "${1:-}"; then
+        echo "Invalid snap name." >&2
+        exit 1
+    fi
+}
+
 require_exec_name() {
     if ! is_valid_exec_name "${1:-}"; then
         echo "Invalid executable name." >&2
@@ -60,6 +75,37 @@ require_action() {
         echo "Action must be install or remove." >&2
         exit 1
     fi
+}
+
+# Authenticate sudo once inside *this* script's shell.
+#
+# When the Toolbox GUI runs a task that needs root it writes the sudo password
+# to the script's stdin (never argv, env, or disk). The GUI's own `sudo -v` is
+# not enough: when the app was started from a launcher there is no terminal,
+# and sudo then keys its credential cache to the *parent PID*, so a cache made
+# by the GUI is invisible to `sudo` calls made from this script. Authenticating
+# here keys the cache to this shell, which is the parent of every later `sudo`.
+#
+# Run by hand from a terminal (stdin is a tty) this does nothing and sudo
+# prompts as usual. Stdin is then pointed at /dev/null so no later command can
+# read leftover input.
+toolbox_sudo_init() {
+    if [[ -t 0 ]]; then
+        return 0
+    fi
+    local password=""
+    if IFS= read -r password && [[ -n "$password" ]]; then
+        # sudo may exit without reading (credentials already cached); `|| true`
+        # keeps printf's SIGPIPE from failing the pipeline under pipefail.
+        if ! { printf '%s\n' "$password" 2>/dev/null || true; } | sudo -S -v >/dev/null 2>&1; then
+            password=""
+            exec </dev/null
+            echo "sudo authentication failed." >&2
+            exit 1
+        fi
+    fi
+    password=""
+    exec </dev/null
 }
 
 arch_multilib_enabled() {

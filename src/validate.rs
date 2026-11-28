@@ -7,6 +7,7 @@
 
 const MAX_PACKAGE_LEN: usize = 128;
 const MAX_FLATPAK_LEN: usize = 255;
+const MAX_SNAP_LEN: usize = 40;
 const MAX_LABEL_LEN: usize = 80;
 const MAX_NOTES_LEN: usize = 240;
 const MAX_CATEGORY_LEN: usize = 64;
@@ -81,6 +82,20 @@ pub fn is_flatpak_id(value: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
     })
+}
+
+/// Snap names: lowercase letters, digits and single hyphens, 1-40 chars,
+/// at least one letter, no leading/trailing hyphen (snapd's own rule).
+pub fn is_snap_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_SNAP_LEN
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && value.chars().any(|c| c.is_ascii_lowercase())
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+        && !value.contains("--")
 }
 
 /// Executable basename used only for icon lookup / catalog metadata.
@@ -195,6 +210,17 @@ pub fn validate_flatpak_id(value: &str) -> Result<(), ValidationError> {
     }
 }
 
+pub fn validate_snap_name(value: &str) -> Result<(), ValidationError> {
+    if is_snap_name(value) {
+        Ok(())
+    } else {
+        Err(err(
+            "snap",
+            "must be a snap name (lowercase letters, digits, single hyphens)",
+        ))
+    }
+}
+
 pub fn validate_exec_name(value: &str) -> Result<(), ValidationError> {
     if is_exec_name(value) {
         Ok(())
@@ -250,6 +276,8 @@ pub fn validate_main_sh_argv(args: &[String]) -> Result<(), ValidationError> {
     let mut label = false;
     let mut package = false;
     let mut flatpak = false;
+    let mut snap = false;
+    let mut system_flatpak = false;
     let mut exec = false;
     let mut action = false;
     let mut index = 0;
@@ -279,6 +307,21 @@ pub fn validate_main_sh_argv(args: &[String]) -> Result<(), ValidationError> {
                 let value = next_flag_value(args, &mut index, "flatpak")?;
                 validate_flatpak_id(value)?;
                 flatpak = true;
+            }
+            "--snap" => {
+                if snap {
+                    return Err(err("snap", "specified more than once"));
+                }
+                let value = next_flag_value(args, &mut index, "snap")?;
+                validate_snap_name(value)?;
+                snap = true;
+            }
+            "--system-flatpak" => {
+                if system_flatpak {
+                    return Err(err("system-flatpak", "specified more than once"));
+                }
+                system_flatpak = true;
+                index += 1;
             }
             "--exec" => {
                 if exec {
@@ -311,8 +354,11 @@ pub fn validate_main_sh_argv(args: &[String]) -> Result<(), ValidationError> {
     if !action {
         return Err(err("action", "must be install or remove"));
     }
-    if !package && !flatpak {
-        return Err(err("target", "package or Flatpak ID is required"));
+    if !package && !flatpak && !snap {
+        return Err(err("target", "package, Flatpak ID, or snap is required"));
+    }
+    if system_flatpak && !flatpak {
+        return Err(err("system-flatpak", "requires --flatpak"));
     }
     Ok(())
 }
@@ -586,6 +632,65 @@ mod tests {
     }
 
     #[test]
+    fn main_sh_argv_accepts_snap_and_system_flatpak_removals() {
+        let check = |items: &[&str]| {
+            let argv: Vec<String> = items.iter().map(|s| (*s).to_owned()).collect();
+            validate_main_sh_argv(&argv)
+        };
+        assert!(check(&["--label", "Firefox", "--snap", "firefox", "remove"]).is_ok());
+        let system_gimp = [
+            "--label",
+            "GIMP",
+            "--flatpak",
+            "org.gimp.GIMP",
+            "--system-flatpak",
+            "remove",
+        ];
+        assert!(check(&system_gimp).is_ok());
+        let native = [
+            "--label",
+            "x",
+            "--package",
+            "x",
+            "--system-flatpak",
+            "remove",
+        ];
+        assert!(check(&native).is_err(), "--system-flatpak needs a flatpak");
+        assert!(check(&["--label", "x", "--snap", "Bad_Name", "remove"]).is_err());
+        assert!(check(&["--label", "x", "--snap", "-x", "remove"]).is_err());
+        let twice = [
+            "--label",
+            "x",
+            "--flatpak",
+            "org.a.B",
+            "--system-flatpak",
+            "--system-flatpak",
+            "remove",
+        ];
+        assert!(check(&twice).is_err());
+    }
+
+    #[test]
+    fn snap_names_follow_snapd_rules() {
+        for good in ["firefox", "thunderbird", "code", "gnome-42-2204", "7zip"] {
+            assert!(is_snap_name(good), "{good}");
+        }
+        for bad in [
+            "",
+            "-firefox",
+            "firefox-",
+            "fire--fox",
+            "Firefox",
+            "fire_fox",
+            "123",
+            "a;b",
+        ] {
+            assert!(!is_snap_name(bad), "{bad}");
+        }
+        assert!(!is_snap_name(&"a".repeat(41)));
+    }
+
+    #[test]
     fn bash_package_and_flatpak_validators_agree_with_rust() {
         let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("toolbox-lib.sh");
         assert!(lib.is_file());
@@ -605,6 +710,12 @@ mod tests {
             ),
             ("is_valid_flatpak_id", "nodot", false),
             ("is_valid_flatpak_id", "com.evil;App", false),
+            ("is_valid_snap_name", "firefox", true),
+            ("is_valid_snap_name", "gnome-42-2204", true),
+            ("is_valid_snap_name", "-firefox", false),
+            ("is_valid_snap_name", "fire--fox", false),
+            ("is_valid_snap_name", "Firefox", false),
+            ("is_valid_snap_name", "123", false),
             ("is_valid_action", "install", true),
             ("is_valid_action", "upgrade", false),
             ("is_valid_label", "Brave Browser", true),
@@ -796,6 +907,43 @@ mod tests {
             output.status.success(),
             "stderr: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn sudo_init_authenticates_from_stdin_without_argv_and_closes_stdin() {
+        // A fake sudo on PATH records its argv and stdin, so this never touches
+        // the real sudo. The password must arrive on stdin, never in argv.
+        let output = bash_lib(
+            r#"
+            tmp=$(mktemp -d)
+            cat >"$tmp/sudo" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$*" >>"$TOOLBOX_FAKE_SUDO_LOG.argv"
+cat >>"$TOOLBOX_FAKE_SUDO_LOG.stdin"
+FAKE
+            chmod 700 "$tmp/sudo"
+            export TOOLBOX_FAKE_SUDO_LOG="$tmp/log"
+            PATH="$tmp:$PATH"
+            printf 'hunter2\nleftover\n' | {
+                toolbox_sudo_init
+                IFS= read -r rest && echo "stdin still open: $rest"
+            }
+            grep -qx -- '-S -v' "$tmp/log.argv" || { echo "argv: $(cat "$tmp/log.argv")"; exit 2; }
+            grep -q hunter2 "$tmp/log.argv" && exit 3
+            grep -qx hunter2 "$tmp/log.stdin" || exit 4
+            rm -rf "$tmp"
+            "#,
+        );
+        assert!(
+            output.status.success(),
+            "stdout: {} stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("stdin still open"),
+            "later commands must not be able to read leftover stdin"
         );
     }
 

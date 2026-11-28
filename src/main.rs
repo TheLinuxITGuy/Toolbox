@@ -29,7 +29,7 @@ use system::{
     distro_name, env_or_unknown, scan_removable_apps, strip_ansi, uptime_compact, uptime_prose,
 };
 use theme::{Palette, ThemeFamily, ThemeMode};
-use validate::{Action, is_exec_name, is_label, zeroize_string};
+use validate::{Action, is_exec_name, is_label, is_snap_name, zeroize_string};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -710,6 +710,11 @@ impl ToolboxApp {
             self.clear_all_selections();
         }
         self.is_running = false;
+        // Installs and removes change what is on the system; the Uninstall
+        // list must not keep showing apps that were just removed.
+        if !matches!(self.remove_scan, RemoveScanState::Scanning) {
+            self.remove_scan = RemoveScanState::Idle;
+        }
         zeroize_string(&mut self.password);
         self.tx = None;
         self.rx = None;
@@ -1884,6 +1889,14 @@ impl eframe::App for ToolboxApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.drain_runner_messages();
         self.drain_remove_scan();
+        // finish_run marks the list stale (Idle); rescan as soon as it is visible.
+        if self.page == Page::Apps
+            && self.apps_mode == AppsMode::Remove
+            && matches!(self.remove_scan, RemoveScanState::Idle)
+        {
+            let ctx = ui.ctx().clone();
+            self.start_remove_scan(&ctx);
+        }
 
         let palette = self.palette();
         Panel::top("topbar")
@@ -3068,15 +3081,55 @@ fn resolve_icon_key(key: &'static str, theme: ThemeMode) -> &'static str {
     }
 }
 
+/// Turn a launcher name into something `main.sh --label` accepts
+/// ("Files & Folders" -> "Files Folders"); fall back to the package/app ID.
+fn removable_label(app: &RemovableApp) -> String {
+    let cleaned: String = app
+        .label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '(' | ')' | '-') {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let cleaned = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("..", ".");
+    let cleaned = cleaned.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    let cleaned: String = cleaned.chars().take(80).collect();
+    let cleaned = cleaned.trim_end();
+    if is_label(cleaned) {
+        cleaned.to_owned()
+    } else {
+        app.detail.clone()
+    }
+}
+
 fn removable_remove_command(
     base_dir: &std::path::Path,
     app: &RemovableApp,
 ) -> Result<Vec<String>, String> {
-    let label = if is_label(&app.label) {
-        app.label.clone()
-    } else {
-        app.detail.clone()
-    };
+    let label = removable_label(app);
+    if app.source == RemovableSource::Snap {
+        if !is_snap_name(&app.detail) {
+            return Err("invalid snap name".to_owned());
+        }
+        let script = catalog::resolve_helper_script(base_dir, "main.sh")?;
+        return Ok(vec![
+            "bash".to_owned(),
+            script,
+            "--label".to_owned(),
+            label,
+            "--snap".to_owned(),
+            app.detail.clone(),
+            Action::Remove.as_str().to_owned(),
+        ]);
+    }
     let exec_name = app
         .exec
         .as_deref()
@@ -3094,8 +3147,17 @@ fn removable_remove_command(
     match app.source {
         RemovableSource::Native => entry.package_name = app.detail.clone(),
         RemovableSource::Flatpak => entry.flatpak_id = app.detail.clone(),
+        RemovableSource::Snap => {}
     }
-    entry.try_command(base_dir, Action::Remove)
+    let mut command = entry.try_command(base_dir, Action::Remove)?;
+    if app.source == RemovableSource::Flatpak && app.system_wide {
+        // Before the trailing action; tells main.sh (and the privilege check)
+        // that this removal touches the system installation and needs root.
+        let action = command.pop().unwrap_or_default();
+        command.push("--system-flatpak".to_owned());
+        command.push(action);
+    }
+    Ok(command)
 }
 
 fn paint_source_pill(painter: &Painter, left_center: Pos2, label: &str, palette: &Palette) {
@@ -3426,6 +3488,7 @@ mod tests {
             detail: detail.to_owned(),
             exec: Some(detail.to_owned()),
             is_toolbox,
+            system_wide: false,
         }
     }
 
@@ -3475,6 +3538,52 @@ mod tests {
             toast: None,
             hardware: system::HardwareSnapshot::default(),
         }
+    }
+
+    #[test]
+    fn removable_commands_cover_snap_and_system_flatpak() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut app = sample_removable("GIMP", "org.gimp.GIMP", false);
+        app.source = RemovableSource::Flatpak;
+
+        let user = removable_remove_command(&base, &app).expect("user flatpak");
+        assert!(!user.contains(&"--system-flatpak".to_owned()));
+        if system::command_exists("flatpak") {
+            assert!(!crate::runner::command_needs_privileges(&user));
+        }
+
+        app.system_wide = true;
+        let system_cmd = removable_remove_command(&base, &app).expect("system flatpak");
+        assert_eq!(
+            &system_cmd[system_cmd.len() - 2..],
+            ["--system-flatpak", "remove"]
+        );
+        assert!(crate::runner::command_needs_privileges(&system_cmd));
+        crate::validate::validate_main_sh_argv(&system_cmd[2..]).expect("valid argv");
+
+        let mut snap = sample_removable("Firefox Web Browser", "firefox", false);
+        snap.source = RemovableSource::Snap;
+        let snap_cmd = removable_remove_command(&base, &snap).expect("snap");
+        assert!(
+            snap_cmd
+                .windows(2)
+                .any(|pair| pair == ["--snap", "firefox"])
+        );
+        assert_eq!(snap_cmd.last().map(String::as_str), Some("remove"));
+        crate::validate::validate_main_sh_argv(&snap_cmd[2..]).expect("valid argv");
+
+        snap.detail = "Not_A_Snap".to_owned();
+        assert!(removable_remove_command(&base, &snap).is_err());
+    }
+
+    #[test]
+    fn removable_labels_are_sanitized_not_dropped() {
+        let label = |text: &str| removable_label(&sample_removable(text, "pkg-name", false));
+        assert_eq!(label("Files & Folders"), "Files Folders");
+        assert_eq!(label("Visual Studio Code"), "Visual Studio Code");
+        assert_eq!(label("Paint: Pro"), "Paint Pro");
+        assert_eq!(label("日本語"), "pkg-name");
+        assert_eq!(label("  -- odd"), "odd");
     }
 
     #[test]

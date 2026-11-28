@@ -4,11 +4,14 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=toolbox-lib.sh
 source "${SCRIPT_DIR}/toolbox-lib.sh"
+toolbox_sudo_init
 
 ACTION=""
 APP_LABEL=""
 PACKAGE_NAME=""
 FLATPAK_ID=""
+SNAP_NAME=""
+SYSTEM_FLATPAK=0
 EXEC_NAME=""
 
 print_header() {
@@ -21,7 +24,7 @@ print_header() {
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") --label <label> [--package <package>] [--flatpak <flatpak-id>] [--exec <exec-name>] <install|remove>
+Usage: $(basename "$0") --label <label> [--package <package>] [--flatpak <flatpak-id> [--system-flatpak]] [--snap <snap>] [--exec <exec-name>] <install|remove>
 EOF
 }
 
@@ -38,6 +41,14 @@ while [[ $# -gt 0 ]]; do
         --flatpak)
             FLATPAK_ID=${2:-}
             shift 2
+            ;;
+        --snap)
+            SNAP_NAME=${2:-}
+            shift 2
+            ;;
+        --system-flatpak)
+            SYSTEM_FLATPAK=1
+            shift
             ;;
         --exec)
             EXEC_NAME=${2:-}
@@ -68,12 +79,19 @@ fi
 if [[ -n "$FLATPAK_ID" ]]; then
     require_flatpak_id "$FLATPAK_ID"
 fi
+if [[ -n "$SNAP_NAME" ]]; then
+    require_snap_name "$SNAP_NAME"
+fi
 if [[ -n "$EXEC_NAME" ]]; then
     require_exec_name "$EXEC_NAME"
 fi
 
-if [[ -z "$PACKAGE_NAME" && -z "$FLATPAK_ID" ]]; then
-    echo "At least one install target is required (package or Flatpak ID)." >&2
+if [[ -z "$PACKAGE_NAME" && -z "$FLATPAK_ID" && -z "$SNAP_NAME" ]]; then
+    echo "At least one target is required (package, Flatpak ID, or snap)." >&2
+    exit 1
+fi
+if [[ "$SYSTEM_FLATPAK" -eq 1 && -z "$FLATPAK_ID" ]]; then
+    echo "--system-flatpak requires --flatpak." >&2
     exit 1
 fi
 
@@ -112,30 +130,71 @@ apt_install_tool() {
 
 APT_TOOL=$(apt_install_tool)
 
+# There is no terminal to answer debconf questions or dpkg config-file
+# prompts, so never ask them: keep existing config files and take defaults.
+APT_NONINTERACTIVE=(env DEBIAN_FRONTEND=noninteractive)
+APT_DPKG_OPTS=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+
 apt_update() {
     if [[ "$APT_TOOL" == "nala" ]]; then
-        sudo nala update
+        sudo "${APT_NONINTERACTIVE[@]}" nala update
     else
-        sudo apt-get update
+        sudo "${APT_NONINTERACTIVE[@]}" apt-get update
     fi
 }
 
 apt_install() {
     if [[ "$APT_TOOL" == "nala" ]]; then
-        sudo nala install -y -- "$@"
-        sudo nala install -f -y
+        sudo "${APT_NONINTERACTIVE[@]}" nala install -y -- "$@"
+        sudo "${APT_NONINTERACTIVE[@]}" nala install -f -y
     else
-        sudo apt-get install -y -- "$@"
-        sudo apt-get install -f -y
+        sudo "${APT_NONINTERACTIVE[@]}" apt-get install -y "${APT_DPKG_OPTS[@]}" -- "$@"
+        sudo "${APT_NONINTERACTIVE[@]}" apt-get install -f -y "${APT_DPKG_OPTS[@]}"
     fi
 }
 
 apt_remove() {
     if [[ "$APT_TOOL" == "nala" ]]; then
-        sudo nala remove -y -- "$@"
+        sudo "${APT_NONINTERACTIVE[@]}" nala remove -y -- "$@"
     else
-        sudo apt-get remove -y -- "$@"
-        sudo apt-get autoremove -y
+        sudo "${APT_NONINTERACTIVE[@]}" apt-get remove -y -- "$@"
+        sudo "${APT_NONINTERACTIVE[@]}" apt-get autoremove -y
+    fi
+}
+
+dpkg_source_of() {
+    dpkg-query -W -f='${source:Package}' "$1" 2>/dev/null
+}
+
+# Simulate the removal first. apt removes every package that depends on the
+# target, and when that includes a desktop metapackage (task-gnome-desktop,
+# ubuntu-desktop, ...) the autoremove that follows would strip the desktop.
+# Allow extra removals only when they come from the same source package as the
+# target (e.g. libreoffice-writer taking the libreoffice metapackage with it).
+apt_removal_is_safe() {
+    local package=$1 simulation target_source other other_source
+    local -a blocked=()
+
+    if ! simulation=$(LC_ALL=C apt-get -s remove -- "$package" 2>&1); then
+        echo "$package can't be removed: other installed packages need it." >&2
+        printf '%s\n' "$simulation" | grep -E 'Depends|is selected for install|^E:' | head -n 6 >&2 || true
+        return 1
+    fi
+
+    target_source=$(dpkg_source_of "$package")
+    while IFS= read -r other; do
+        other=${other%%:*}
+        [[ -z "$other" || "$other" == "$package" ]] && continue
+        other_source=$(dpkg_source_of "$other")
+        if [[ -z "$target_source" || "$other_source" != "$target_source" ]]; then
+            blocked+=("$other")
+        fi
+    done < <(printf '%s\n' "$simulation" | awk '$1 == "Remv" { print $2 }')
+
+    if [[ ${#blocked[@]} -gt 0 ]]; then
+        echo "Not removing $package: apt would also remove ${blocked[*]}, which depend on it." >&2
+        echo "If that is what you want, remove $package from a terminal instead." >&2
+        return 1
     fi
 }
 
@@ -269,14 +328,27 @@ install_brave_origin() {
     fi
 
     chmod 700 "$tmp/install.sh"
-    if ! install_noninteractive_sudo_wrapper "$wrap_dir"; then
-        rm -rf "$tmp"
-        exit 1
-    fi
 
     echo "Running verified Brave Origin installer..."
     # Execute the downloaded file. Do not pipe curl to sh and do not eval.
-    if ! PATH="$wrap_dir:$PATH" FLAVOR=origin CHANNEL=release "$tmp/install.sh"; then
+    local status=0
+    if [[ "$PACKAGE_MANAGER" == "pacman" ]]; then
+        # The Arch path builds from the AUR, and AUR helpers refuse to run as
+        # root, so run as this user and let its own sudo calls fail fast
+        # (sudo -n) instead of hanging on a password prompt.
+        if ! install_noninteractive_sudo_wrapper "$wrap_dir"; then
+            rm -rf "$tmp"
+            exit 1
+        fi
+        PATH="$wrap_dir:$PATH" FLAVOR=origin CHANNEL=release "$tmp/install.sh" || status=$?
+    else
+        # The installer skips sudo when it already runs as root. Running it
+        # through this shell's sudo reuses the credentials toolbox_sudo_init
+        # cached; a nested sudo inside the installer would not see them when
+        # the Toolbox was started without a terminal.
+        sudo env FLAVOR=origin CHANNEL=release "$tmp/install.sh" || status=$?
+    fi
+    if [[ "$status" -ne 0 ]]; then
         rm -rf "$tmp"
         echo "Brave Origin installer failed." >&2
         exit 1
@@ -329,10 +401,13 @@ remove_native_package() {
 
     case "$PACKAGE_MANAGER" in
         apt)
+            apt_removal_is_safe "$package" || return 1
             apt_remove "$package"
             ;;
         pacman)
-            sudo pacman -R --noconfirm -- "$package"
+            # -s also drops dependencies nothing else needs. pacman refuses (and
+            # explains) when another installed package still requires this one.
+            sudo pacman -Rs --noconfirm -- "$package"
             ;;
         dnf)
             sudo dnf remove -y -- "$package"
@@ -376,17 +451,48 @@ install_flatpak_app() {
     run_flatpak install --user -y -- flathub "$app_id"
 }
 
+# Removes the app from every installation that has it. User installs need no
+# root; the system installation is removed with sudo (requested by the GUI via
+# --system-flatpak, which also makes it ask for the password up front).
 remove_flatpak_app() {
-    local app_id=$1
+    local app_id=$1 removed=0
     require_flatpak_id "$app_id"
     ensure_flatpak
 
-    if ! flatpak_installed "$app_id"; then
-        echo "$app_id is not installed. Skipping removal."
-        return 0
+    if command flatpak info --user "$app_id" >/dev/null 2>&1; then
+        run_flatpak uninstall --user -y --noninteractive -- "$app_id"
+        run_flatpak uninstall --user -y --noninteractive --unused || true
+        removed=1
     fi
 
-    run_flatpak uninstall -y -- "$app_id"
+    if command flatpak info --system "$app_id" >/dev/null 2>&1; then
+        if [[ "$SYSTEM_FLATPAK" -eq 1 ]] || sudo -n true 2>/dev/null; then
+            sudo flatpak uninstall --system -y --noninteractive -- "$app_id"
+            sudo flatpak uninstall --system -y --noninteractive --unused || true
+            removed=1
+        else
+            echo "$app_id is installed for all users; removing it needs your password. Rescan the Uninstall list and try again." >&2
+            return 1
+        fi
+    fi
+
+    if [[ "$removed" -eq 0 ]]; then
+        echo "$app_id is not installed. Skipping removal."
+    fi
+}
+
+remove_snap_app() {
+    local snap=$1
+    require_snap_name "$snap"
+    if ! command_exists snap; then
+        echo "The snap command is not installed." >&2
+        return 1
+    fi
+    if ! snap list "$snap" >/dev/null 2>&1; then
+        echo "$snap is not installed. Skipping removal."
+        return 0
+    fi
+    sudo snap remove "$snap"
 }
 
 print_header "${ACTION^} ${APP_LABEL}"
@@ -399,11 +505,18 @@ if [[ "$ACTION" == "install" ]]; then
     if [[ -n "$FLATPAK_ID" ]]; then
         install_flatpak_app "$FLATPAK_ID"
     fi
+    if [[ -n "$SNAP_NAME" ]]; then
+        echo "Installing snaps is not supported." >&2
+        exit 1
+    fi
 elif [[ "$ACTION" == "remove" ]]; then
     if [[ -n "$PACKAGE_NAME" ]]; then
         remove_native "$PACKAGE_NAME"
     fi
     if [[ -n "$FLATPAK_ID" ]]; then
         remove_flatpak_app "$FLATPAK_ID"
+    fi
+    if [[ -n "$SNAP_NAME" ]]; then
+        remove_snap_app "$SNAP_NAME"
     fi
 fi

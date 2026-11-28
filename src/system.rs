@@ -2,14 +2,15 @@
 //! strings and never invoke a shell.
 
 use std::{
+    collections::{BTreeMap, HashMap},
     env,
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
-use crate::validate::{is_flatpak_id, is_package_name};
+use crate::validate::{is_flatpak_id, is_package_name, is_snap_name};
 
 pub fn distro_name() -> String {
     let Ok(contents) = fs::read_to_string("/etc/os-release") else {
@@ -208,6 +209,7 @@ pub fn strip_ansi(input: &str) -> String {
 pub enum RemovableSource {
     Native,
     Flatpak,
+    Snap,
 }
 
 impl RemovableSource {
@@ -215,6 +217,7 @@ impl RemovableSource {
         match self {
             Self::Native => "native",
             Self::Flatpak => "flatpak",
+            Self::Snap => "snap",
         }
     }
 }
@@ -223,9 +226,12 @@ impl RemovableSource {
 pub struct RemovableApp {
     pub label: String,
     pub source: RemovableSource,
+    /// Package name, Flatpak ID, or snap name: the removal target.
     pub detail: String,
     pub exec: Option<String>,
     pub is_toolbox: bool,
+    /// Flatpak only: installed in the system installation, so removal needs root.
+    pub system_wide: bool,
 }
 
 impl RemovableApp {
@@ -236,13 +242,39 @@ impl RemovableApp {
     }
 }
 
+/// Directories whose `.desktop` files belong to native packages.
+const NATIVE_APPLICATION_DIRS: &[&str] =
+    &["/usr/share/applications", "/usr/local/share/applications"];
+
+/// snapd exports one `<snap>_<app>.desktop` file per graphical snap app here.
+const SNAP_APPLICATION_DIR: &str = "/var/lib/snapd/desktop/applications";
+
 /// Scan apps that are actually installed. Never consults apps_config.csv.
+///
+/// Native apps are found from the launcher (`.desktop`) files on disk and then
+/// mapped to the package that owns them. This deliberately does not filter on
+/// "manually installed": distro installers mark most desktop apps as automatic
+/// dependencies of a desktop metapackage, so filtering on that hides them.
 pub fn scan_removable_apps(package_manager: PackageManager) -> Result<Vec<RemovableApp>, String> {
     let mut apps = Vec::new();
+    let mut errors = Vec::new();
     if command_exists("flatpak") {
-        apps.extend(scan_flatpak_apps()?);
+        match scan_flatpak_apps() {
+            Ok(found) => apps.extend(found),
+            Err(error) => errors.push(error),
+        }
     }
-    apps.extend(scan_native_apps(package_manager)?);
+    match scan_native_apps(package_manager) {
+        Ok(found) => apps.extend(found),
+        Err(error) => errors.push(error),
+    }
+    if command_exists("snap") {
+        apps.extend(scan_snap_apps(Path::new(SNAP_APPLICATION_DIR)));
+    }
+    // One broken source should not hide the others; fail only if nothing worked.
+    if apps.is_empty() && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
     apps.sort_by(|left, right| {
         left.label
             .to_ascii_lowercase()
@@ -253,176 +285,350 @@ pub fn scan_removable_apps(package_manager: PackageManager) -> Result<Vec<Remova
 }
 
 fn scan_flatpak_apps() -> Result<Vec<RemovableApp>, String> {
-    let stdout = command_stdout("flatpak", &["list", "--app", "--columns=application,name"])
-        .map_err(|error| format!("flatpak list failed: {error}"))?;
-    let mut apps = Vec::new();
+    // `installation` tells user installs (removable without root) from system ones.
+    let (stdout, has_scope) = match command_stdout(
+        "flatpak",
+        &["list", "--app", "--columns=application,name,installation"],
+    ) {
+        Ok(stdout) => (stdout, true),
+        Err(_) => (
+            command_stdout("flatpak", &["list", "--app", "--columns=application,name"])
+                .map_err(|error| format!("flatpak list failed: {error}"))?,
+            false,
+        ),
+    };
+    Ok(parse_flatpak_list(&stdout, has_scope))
+}
+
+fn parse_flatpak_list(stdout: &str, has_scope: bool) -> Vec<RemovableApp> {
+    // An app can be installed in both the user and system installation; show
+    // it once and remember whether any copy is system-wide.
+    let mut by_id: BTreeMap<String, (String, bool)> = BTreeMap::new();
     for line in stdout.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let (id, name) = split_flatpak_list_row(line);
+        let (id, name, scope) = split_flatpak_list_row(line, has_scope);
         if !is_flatpak_id(id) {
             continue;
         }
-        let label = if name.is_empty() {
-            id.to_owned()
-        } else {
-            name.to_owned()
-        };
-        apps.push(RemovableApp {
-            is_toolbox: id == "linux-it-guy-toolbox",
+        let system = has_scope && !scope.is_empty() && scope != "user";
+        let label = if name.is_empty() { id } else { name };
+        let entry = by_id
+            .entry(id.to_owned())
+            .or_insert_with(|| (label.to_owned(), false));
+        entry.1 |= system;
+    }
+    by_id
+        .into_iter()
+        .map(|(id, (label, system_wide))| RemovableApp {
             label,
             source: RemovableSource::Flatpak,
-            detail: id.to_owned(),
+            detail: id,
             exec: None,
-        });
-    }
-    Ok(apps)
+            is_toolbox: false,
+            system_wide,
+        })
+        .collect()
 }
 
-fn split_flatpak_list_row(line: &str) -> (&str, &str) {
-    if let Some((id, name)) = line.split_once('\t') {
-        return (id.trim(), name.trim());
-    }
-    if let Some((id, name)) = line.split_once("  ") {
-        return (id.trim(), name.trim());
-    }
-    (line.trim(), "")
+/// Splits `id<TAB>name[<TAB>installation]`. Falls back to runs of two spaces
+/// for older flatpak builds that pad columns instead of tab-separating them.
+fn split_flatpak_list_row(line: &str, has_scope: bool) -> (&str, &str, &str) {
+    let fields: Vec<&str> = if line.contains('\t') {
+        line.split('\t').map(str::trim).collect()
+    } else {
+        line.split("  ")
+            .map(str::trim)
+            .filter(|field| !field.is_empty())
+            .collect()
+    };
+    let id = fields.first().copied().unwrap_or_default();
+    let name = fields.get(1).copied().unwrap_or_default();
+    let scope = if has_scope {
+        fields.get(2).copied().unwrap_or_default()
+    } else {
+        ""
+    };
+    (id, name, scope)
+}
+
+struct DesktopCandidate {
+    path: PathBuf,
+    entry: DesktopEntry,
 }
 
 fn scan_native_apps(package_manager: PackageManager) -> Result<Vec<RemovableApp>, String> {
-    let packages = user_installed_packages(package_manager)?;
-    let exe = env::current_exe().ok();
-    let mut apps = Vec::new();
-    for package in packages {
-        if !is_package_name(&package) {
-            continue;
+    if package_manager == PackageManager::Unknown {
+        return Ok(Vec::new());
+    }
+    let candidates: Vec<DesktopCandidate> = NATIVE_APPLICATION_DIRS
+        .iter()
+        .flat_map(|dir| desktop_files_in(Path::new(dir)))
+        .filter_map(|path| {
+            let contents = fs::read_to_string(&path).ok()?;
+            let entry = parse_desktop_entry(&contents);
+            entry
+                .is_visible_app()
+                .then_some(DesktopCandidate { path, entry })
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let exe = env::current_exe().ok().filter(|path| path.is_absolute());
+    let mut query: Vec<PathBuf> = candidates.iter().map(|c| c.path.clone()).collect();
+    if let Some(exe) = &exe {
+        query.push(exe.clone());
+    }
+    let owners = owning_packages(package_manager, &query)?;
+    let toolbox_package = exe.as_ref().and_then(|path| owners.get(path));
+    let exe_name = exe
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str());
+
+    let mut by_package: BTreeMap<&str, Vec<&DesktopCandidate>> = BTreeMap::new();
+    for candidate in &candidates {
+        if let Some(package) = owners.get(&candidate.path) {
+            by_package.entry(package).or_default().push(candidate);
         }
-        let Some((label, exec, files)) = visible_desktop_for_package(package_manager, &package)
-        else {
+    }
+
+    let mut apps = Vec::new();
+    for (package, entries) in by_package {
+        let Some(best) = pick_desktop_for_package(package, &entries) else {
             continue;
         };
         let is_toolbox = package == "linux-it-guy-toolbox"
             || package == "linux-it-guy-toolbox-bin"
-            || exe
-                .as_ref()
-                .is_some_and(|path| package_owns_executable(&files, path, exec.as_deref()));
+            || toolbox_package.is_some_and(|owner| owner == package)
+            || entries
+                .iter()
+                .any(|c| exe_name.is_some() && c.entry.exec.as_deref() == exe_name);
+        let label = if best.entry.name.is_empty() {
+            package.to_owned()
+        } else {
+            best.entry.name.clone()
+        };
         apps.push(RemovableApp {
             label,
             source: RemovableSource::Native,
-            detail: package,
-            exec,
+            detail: package.to_owned(),
+            exec: best.entry.exec.clone(),
             is_toolbox,
+            system_wide: false,
         });
     }
     Ok(apps)
 }
 
-fn user_installed_packages(package_manager: PackageManager) -> Result<Vec<String>, String> {
-    match package_manager {
-        PackageManager::Apt => Ok(parse_package_lines(&command_stdout(
-            "apt-mark",
-            &["showmanual"],
-        )?)),
-        PackageManager::Pacman => Ok(parse_package_lines(&command_stdout("pacman", &["-Qqe"])?)),
-        PackageManager::Dnf => dnf_user_installed_packages(),
-        PackageManager::Unknown => Ok(Vec::new()),
-    }
-}
-
-fn dnf_user_installed_packages() -> Result<Vec<String>, String> {
-    if let Ok(stdout) = command_stdout(
-        "dnf",
-        &["repoquery", "--userinstalled", "--qf", "%{name}\n"],
-    ) {
-        let packages = parse_package_lines(&stdout);
-        if !packages.is_empty() || stdout.trim().is_empty() {
-            return Ok(packages);
+/// `.desktop` files in `dir` and one level of subdirectories (e.g. `kde4/`).
+fn desktop_files_in(dir: &Path) -> Vec<PathBuf> {
+    fn collect(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() && depth > 0 {
+                collect(&path, depth - 1, out);
+            } else if meta.is_file() && is_application_desktop(&path) {
+                out.push(path);
+            }
         }
     }
-
-    let history = command_stdout("dnf", &["history", "userinstalled"])?;
-    let requested = parse_package_lines(&history);
-    if requested.is_empty() {
-        return Ok(requested);
-    }
-
-    match command_stdout("rpm", &["-qa", "--qf", "%{NAME}\n"]) {
-        Ok(installed) => {
-            let installed = parse_package_lines(&installed);
-            Ok(requested
-                .into_iter()
-                .filter(|name| installed.iter().any(|pkg| pkg == name))
-                .collect())
-        }
-        Err(_) => Ok(requested),
-    }
+    let mut out = Vec::new();
+    collect(dir, 1, &mut out);
+    out.sort();
+    out
 }
 
-fn parse_package_lines(stdout: &str) -> Vec<String> {
-    stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| is_package_name(line))
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
-fn visible_desktop_for_package(
-    package_manager: PackageManager,
+/// Prefer the launcher named after the package (`vlc.desktop`,
+/// `org.gnome.Evince.desktop` for `evince`, `debian-xterm.desktop` for `xterm`).
+fn pick_desktop_for_package<'a>(
     package: &str,
-) -> Option<(String, Option<String>, Vec<PathBuf>)> {
-    let files = package_files(package_manager, package).ok()?;
-    let mut chosen = None;
-    for path in files.iter().filter(|path| is_application_desktop(path)) {
-        let Ok(contents) = fs::read_to_string(path) else {
+    entries: &[&'a DesktopCandidate],
+) -> Option<&'a DesktopCandidate> {
+    let score = |candidate: &DesktopCandidate| -> u8 {
+        let Some(stem) = candidate.path.file_stem().and_then(|stem| stem.to_str()) else {
+            return 0;
+        };
+        let last = stem.rsplit('.').next().unwrap_or(stem);
+        if stem == package {
+            4
+        } else if last.eq_ignore_ascii_case(package) {
+            3
+        } else if stem.ends_with(&format!("-{package}")) {
+            2
+        } else if stem
+            .to_ascii_lowercase()
+            .contains(&package.to_ascii_lowercase())
+        {
+            1
+        } else {
+            0
+        }
+    };
+    // max_by_key keeps the last maximum; iterate in reverse so ties keep path order.
+    entries
+        .iter()
+        .rev()
+        .max_by_key(|candidate| score(candidate))
+        .copied()
+}
+
+/// Map each path to the native package that owns it, in as few process
+/// launches as possible. Unowned paths are simply absent from the map.
+fn owning_packages(
+    package_manager: PackageManager,
+    paths: &[PathBuf],
+) -> Result<HashMap<PathBuf, String>, String> {
+    let args: Vec<&str> = paths.iter().filter_map(|path| path.to_str()).collect();
+    match package_manager {
+        PackageManager::Apt => {
+            let mut argv = vec!["-S"];
+            argv.extend(&args);
+            // Exits 1 when any path is unowned, but still lists the owned ones.
+            let stdout = command_stdout_lenient("dpkg-query", &argv)?;
+            Ok(parse_dpkg_search(&stdout))
+        }
+        PackageManager::Pacman => {
+            let mut argv = vec!["-Qo", "--"];
+            argv.extend(&args);
+            let stdout = command_stdout_lenient("pacman", &argv)?;
+            Ok(parse_pacman_owners(&stdout))
+        }
+        PackageManager::Dnf => rpm_owners(&args),
+        PackageManager::Unknown => Ok(HashMap::new()),
+    }
+}
+
+/// Parses `dpkg-query -S` lines: `pkg: /path`, `pkg1, pkg2: /path`, or
+/// `pkg:arch: /path`. Diversion notes (`diversion by x from: /path`) are skipped.
+fn parse_dpkg_search(stdout: &str) -> HashMap<PathBuf, String> {
+    let mut owners = HashMap::new();
+    for line in stdout.lines() {
+        let Some(split) = line.find(": /") else {
+            continue;
+        };
+        let (packages, path) = (&line[..split], line[split + 2..].trim());
+        let owner = packages
+            .split(", ")
+            .map(|package| package.split(':').next().unwrap_or(package).trim())
+            .find(|package| is_package_name(package));
+        if let Some(owner) = owner {
+            owners
+                .entry(PathBuf::from(path))
+                .or_insert_with(|| owner.to_owned());
+        }
+    }
+    owners
+}
+
+/// Parses `pacman -Qo` lines: `/path is owned by pkg 1.0-1`.
+fn parse_pacman_owners(stdout: &str) -> HashMap<PathBuf, String> {
+    let mut owners = HashMap::new();
+    for line in stdout.lines() {
+        let Some((path, rest)) = line.split_once(" is owned by ") else {
+            continue;
+        };
+        if let Some(package) = rest
+            .split_whitespace()
+            .next()
+            .filter(|p| is_package_name(p))
+        {
+            owners.insert(PathBuf::from(path.trim()), package.to_owned());
+        }
+    }
+    owners
+}
+
+fn rpm_owners(paths: &[&str]) -> Result<HashMap<PathBuf, String>, String> {
+    let mut argv = vec!["-qf", "--qf", "%{NAME}\\n", "--"];
+    argv.extend(paths);
+    let stdout = command_stdout_lenient("rpm", &argv)?;
+    let lines: Vec<&str> = stdout.lines().collect();
+    // One line per path (name, or "file ... is not owned") lets us zip. A path
+    // with two owners breaks that, so fall back to asking one path at a time.
+    if lines.len() == paths.len() {
+        return Ok(paths
+            .iter()
+            .zip(lines)
+            .filter(|(_, name)| is_package_name(name.trim()))
+            .map(|(path, name)| (PathBuf::from(path), name.trim().to_owned()))
+            .collect());
+    }
+    let mut owners = HashMap::new();
+    for path in paths {
+        let Ok(stdout) = command_stdout_lenient("rpm", &["-qf", "--qf", "%{NAME}\\n", "--", path])
+        else {
+            continue;
+        };
+        if let Some(name) = stdout
+            .lines()
+            .map(str::trim)
+            .find(|name| is_package_name(name))
+        {
+            owners.insert(PathBuf::from(path), name.to_owned());
+        }
+    }
+    Ok(owners)
+}
+
+fn scan_snap_apps(dir: &Path) -> Vec<RemovableApp> {
+    let mut by_snap: BTreeMap<String, Vec<(String, DesktopEntry)>> = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let (snap, app) = stem.split_once('_').unwrap_or((stem, stem));
+        if !is_snap_name(snap) {
+            continue;
+        }
+        let Ok(contents) = fs::read_to_string(&path) else {
             continue;
         };
         let parsed = parse_desktop_entry(&contents);
-        if parsed.no_display {
-            continue;
-        }
-        let label = if parsed.name.is_empty() {
-            package.to_owned()
-        } else {
-            parsed.name
-        };
-        let matches_name = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .is_some_and(|stem| stem == package);
-        if matches_name {
-            chosen = Some((label, parsed.exec));
-            break;
-        }
-        if chosen.is_none() {
-            chosen = Some((label, parsed.exec));
+        if parsed.is_visible_app() {
+            by_snap
+                .entry(snap.to_owned())
+                .or_default()
+                .push((app.to_owned(), parsed));
         }
     }
-    chosen.map(|(label, exec)| (label, exec, files))
-}
-
-fn package_files(package_manager: PackageManager, package: &str) -> Result<Vec<PathBuf>, String> {
-    let stdout = match package_manager {
-        PackageManager::Apt => command_stdout("dpkg", &["-L", package])?,
-        PackageManager::Pacman => command_stdout("pacman", &["-Ql", package])?,
-        PackageManager::Dnf => command_stdout("rpm", &["-ql", package])?,
-        PackageManager::Unknown => return Ok(Vec::new()),
-    };
-    Ok(stdout.lines().filter_map(extract_file_path).collect())
-}
-
-fn extract_file_path(line: &str) -> Option<PathBuf> {
-    let path = if let Some(idx) = line.find('/') {
-        line[idx..].trim()
-    } else {
-        line.trim()
-    };
-    if path.is_empty() || path.contains('\0') {
-        return None;
-    }
-    Some(PathBuf::from(path))
+    by_snap
+        .into_iter()
+        .filter_map(|(snap, mut apps)| {
+            apps.sort_by(|left, right| left.0.cmp(&right.0));
+            let index = apps.iter().position(|(app, _)| *app == snap).unwrap_or(0);
+            let (_, entry) = apps.into_iter().nth(index)?;
+            Some(RemovableApp {
+                label: if entry.name.is_empty() {
+                    snap.clone()
+                } else {
+                    entry.name
+                },
+                source: RemovableSource::Snap,
+                detail: snap,
+                exec: entry.exec,
+                is_toolbox: false,
+                system_wide: true,
+            })
+        })
+        .collect()
 }
 
 pub fn is_application_desktop(path: &Path) -> bool {
@@ -442,6 +648,16 @@ pub struct DesktopEntry {
     pub name: String,
     pub exec: Option<String>,
     pub no_display: bool,
+    pub hidden: bool,
+    /// `Type=` value; empty when the key is missing.
+    pub kind: String,
+}
+
+impl DesktopEntry {
+    /// Shown in app menus: an Application that is neither NoDisplay nor Hidden.
+    pub fn is_visible_app(&self) -> bool {
+        !self.no_display && !self.hidden && (self.kind.is_empty() || self.kind == "Application")
+    }
 }
 
 pub fn parse_desktop_entry(contents: &str) -> DesktopEntry {
@@ -460,14 +676,15 @@ pub fn parse_desktop_entry(contents: &str) -> DesktopEntry {
             continue;
         }
         if let Some((key, value)) = line.split_once('=') {
-            match key {
-                "Name" if entry.name.is_empty() => entry.name = value.trim().to_owned(),
+            let value = value.trim();
+            match key.trim() {
+                "Name" if entry.name.is_empty() => entry.name = value.to_owned(),
                 "Exec" if entry.exec.is_none() => {
                     entry.exec = Some(first_exec_token(value));
                 }
-                "NoDisplay" => {
-                    entry.no_display = value.trim().eq_ignore_ascii_case("true");
-                }
+                "NoDisplay" => entry.no_display = value.eq_ignore_ascii_case("true"),
+                "Hidden" => entry.hidden = value.eq_ignore_ascii_case("true"),
+                "Type" => entry.kind = value.to_owned(),
                 _ => {}
             }
         }
@@ -489,31 +706,21 @@ pub fn first_exec_token(exec: &str) -> String {
         .to_owned()
 }
 
-fn package_owns_executable(files: &[PathBuf], exe: &Path, exec: Option<&str>) -> bool {
-    if files.iter().any(|path| path == exe) {
-        return true;
-    }
-    let Some(exe_name) = exe.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    exec == Some(exe_name)
-        || files
-            .iter()
-            .any(|path| path.file_name().and_then(|name| name.to_str()) == Some(exe_name))
-}
-
-fn command_stdout(program: &str, args: &[&str]) -> Result<String, String> {
+fn checked_command(program: &str, args: &[&str]) -> Result<Command, String> {
     if program.is_empty() || program.contains('/') || program.contains('\0') {
         return Err(format!("refusing to run {program}"));
     }
-    for arg in args {
-        if arg.contains('\0') {
-            return Err("command argument contains NUL".to_owned());
-        }
+    if args.iter().any(|arg| arg.contains('\0')) {
+        return Err("command argument contains NUL".to_owned());
     }
+    let mut command = Command::new(program);
+    // Parsers below match English output (`is owned by`), so pin the locale.
+    command.args(args).env("LC_ALL", "C").stdin(Stdio::null());
+    Ok(command)
+}
 
-    let output = Command::new(program)
-        .args(args)
+fn command_stdout(program: &str, args: &[&str]) -> Result<String, String> {
+    let output = checked_command(program, args)?
         .output()
         .map_err(|error| format!("{program} failed to start: {error}"))?;
     if !output.status.success() {
@@ -528,6 +735,15 @@ fn command_stdout(program: &str, args: &[&str]) -> Result<String, String> {
         return Err(format!("{program}: {detail}"));
     }
     String::from_utf8(output.stdout).map_err(|_| format!("{program} output is not valid UTF-8"))
+}
+
+/// Like `command_stdout`, but keeps stdout when the program exits non-zero
+/// (owner queries fail if *any* path is unowned yet still report the rest).
+fn command_stdout_lenient(program: &str, args: &[&str]) -> Result<String, String> {
+    let output = checked_command(program, args)?
+        .output()
+        .map_err(|error| format!("{program} failed to start: {error}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Point-in-time hardware numbers for the System tab.
@@ -745,13 +961,150 @@ mod tests {
     #[test]
     fn split_flatpak_list_row_handles_tab_and_spaces() {
         assert_eq!(
-            split_flatpak_list_row("org.gimp.GIMP\tGNU Image Manipulation Program"),
-            ("org.gimp.GIMP", "GNU Image Manipulation Program")
+            split_flatpak_list_row(
+                "org.gimp.GIMP\tGNU Image Manipulation Program\tsystem",
+                true
+            ),
+            ("org.gimp.GIMP", "GNU Image Manipulation Program", "system")
         );
         assert_eq!(
-            split_flatpak_list_row("com.brave.Browser  Brave"),
-            ("com.brave.Browser", "Brave")
+            split_flatpak_list_row("com.brave.Browser  Brave", false),
+            ("com.brave.Browser", "Brave", "")
         );
+    }
+
+    #[test]
+    fn flatpak_list_dedupes_and_tracks_system_scope() {
+        let apps = parse_flatpak_list(
+            "org.gimp.GIMP\tGIMP\tuser\n\
+             org.gimp.GIMP\tGIMP\tsystem\n\
+             com.spotify.Client\tSpotify\tuser\n\
+             not-an-id\tx\tuser\n",
+            true,
+        );
+        assert_eq!(apps.len(), 2);
+        let gimp = apps.iter().find(|a| a.detail == "org.gimp.GIMP").unwrap();
+        assert!(gimp.system_wide, "a system copy means removal needs root");
+        let spotify = apps
+            .iter()
+            .find(|a| a.detail == "com.spotify.Client")
+            .unwrap();
+        assert!(!spotify.system_wide);
+        assert_eq!(spotify.source, RemovableSource::Flatpak);
+    }
+
+    #[test]
+    fn dpkg_search_handles_multiarch_multi_owner_and_diversions() {
+        let owners = parse_dpkg_search(
+            "firefox-esr: /usr/share/applications/firefox-esr.desktop\n\
+             wine32:i386: /usr/share/applications/wine.desktop\n\
+             libreoffice-common, libreoffice-core: \
+             /usr/share/applications/libreoffice-startcenter.desktop\n\
+             diversion by foo from: /usr/share/applications/bar.desktop\n\
+             dpkg-query: no path found matching pattern /usr/share/applications/x.desktop\n",
+        );
+        let get = |p: &str| owners.get(Path::new(p)).map(String::as_str);
+        assert_eq!(
+            get("/usr/share/applications/firefox-esr.desktop"),
+            Some("firefox-esr")
+        );
+        assert_eq!(get("/usr/share/applications/wine.desktop"), Some("wine32"));
+        assert_eq!(
+            get("/usr/share/applications/libreoffice-startcenter.desktop"),
+            Some("libreoffice-common")
+        );
+        assert_eq!(get("/usr/share/applications/bar.desktop"), None);
+        assert_eq!(owners.len(), 3);
+    }
+
+    #[test]
+    fn pacman_owner_lines_parse() {
+        let owners = parse_pacman_owners(
+            "/usr/share/applications/vlc.desktop is owned by vlc 3.0.21-5\n\
+             error: No package owns /usr/share/applications/x.desktop\n",
+        );
+        assert_eq!(
+            owners
+                .get(Path::new("/usr/share/applications/vlc.desktop"))
+                .map(String::as_str),
+            Some("vlc")
+        );
+        assert_eq!(owners.len(), 1);
+    }
+
+    #[test]
+    fn desktop_visibility_honours_hidden_and_type() {
+        let visible =
+            |body: &str| parse_desktop_entry(&format!("[Desktop Entry]\n{body}")).is_visible_app();
+        assert!(visible("Type=Application\nName=A\n"));
+        assert!(visible("Name=A\n"));
+        assert!(!visible("Type=Link\nName=A\n"));
+        assert!(!visible("Name=A\nHidden=true\n"));
+        assert!(!visible("Name=A\nNoDisplay=true\n"));
+    }
+
+    #[test]
+    fn package_launcher_preference() {
+        let candidate = |path: &str| DesktopCandidate {
+            path: PathBuf::from(path),
+            entry: DesktopEntry::default(),
+        };
+        let uxterm = candidate("/usr/share/applications/debian-uxterm.desktop");
+        let xterm = candidate("/usr/share/applications/debian-xterm.desktop");
+        let best = pick_desktop_for_package("xterm", &[&uxterm, &xterm]).unwrap();
+        assert_eq!(best.path, xterm.path);
+
+        let evince = candidate("/usr/share/applications/org.gnome.Evince.desktop");
+        let other = candidate("/usr/share/applications/a-previewer.desktop");
+        let best = pick_desktop_for_package("evince", &[&other, &evince]).unwrap();
+        assert_eq!(best.path, evince.path);
+
+        let first = candidate("/usr/share/applications/a.desktop");
+        let second = candidate("/usr/share/applications/b.desktop");
+        let best = pick_desktop_for_package("zzz", &[&first, &second]).unwrap();
+        assert_eq!(best.path, first.path, "ties keep path order");
+    }
+
+    #[test]
+    fn snap_scan_groups_by_snap_and_skips_hidden() {
+        let dir = std::env::temp_dir().join(format!("toolbox-snap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, body: &str| {
+            fs::write(dir.join(name), format!("[Desktop Entry]\n{body}")).unwrap();
+        };
+        write(
+            "firefox_firefox.desktop",
+            "Name=Firefox Web Browser\nExec=firefox\n",
+        );
+        write("firefox_geckodriver.desktop", "Name=Gecko\n");
+        write("snapd-helper_x.desktop", "Name=X\nNoDisplay=true\n");
+        write("Bad_Name.desktop", "Name=Bad\n");
+        let apps = scan_snap_apps(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].label, "Firefox Web Browser");
+        assert_eq!(apps[0].detail, "firefox");
+        assert_eq!(apps[0].source, RemovableSource::Snap);
+    }
+
+    /// Prints what the scanner finds on the machine running the tests.
+    /// `cargo test scan_this_machine -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn scan_this_machine() {
+        let started = std::time::Instant::now();
+        let apps = scan_removable_apps(detect_package_manager()).expect("scan");
+        for app in &apps {
+            println!(
+                "{:8} {:40} {}{}",
+                app.source.label(),
+                app.label,
+                app.detail,
+                if app.system_wide { " (system)" } else { "" }
+            );
+        }
+        println!("{} apps in {:?}", apps.len(), started.elapsed());
     }
 
     #[test]
@@ -761,7 +1114,8 @@ mod tests {
         assert!(!prod.contains("bash -c"));
         assert!(!prod.contains("sh -c"));
         assert!(prod.contains("scan_removable_apps"));
-        assert!(prod.contains("apt-mark"));
+        assert!(prod.contains("dpkg-query"));
+        assert!(prod.contains("rpm"));
         assert!(prod.contains("pacman"));
         assert!(prod.contains("dnf"));
     }

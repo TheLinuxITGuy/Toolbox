@@ -22,18 +22,52 @@ const DONE_MARKER: &str = "\u{1e}TOOLBOX-STEP-DONE ";
 const FLATHUB_URL: &str = "https://dl.flathub.org/repo/flathub.flatpakrepo";
 const DEFAULT_CSV: &str = include_str!("../apps_config.csv");
 
-/// Cursor themes offered out of the box: (directory name, label, release archive).
-pub const BUILTIN_CURSORS: [(&str, &str, &str); 2] = [
-    (
-        "Bibata-Modern-Classic",
-        "Bibata Modern Classic",
-        "https://github.com/ful1e5/Bibata_Cursor/releases/download/v2.0.7/Bibata-Modern-Classic.tar.xz",
-    ),
-    (
-        "Bibata-Modern-Ice",
-        "Bibata Modern Ice",
-        "https://github.com/ful1e5/Bibata_Cursor/releases/download/v2.0.7/Bibata-Modern-Ice.tar.xz",
-    ),
+/// Where a built-in cursor theme comes from when it isn't installed yet.
+#[derive(Clone, Copy, Debug)]
+pub enum CursorSource {
+    /// A `.tar.xz` release archive downloaded on demand.
+    Download(&'static str),
+    /// A `.tar.xz` shipped beside the binary in `share/linux-toolbox/cursors/`.
+    Bundled(&'static str),
+}
+
+impl CursorSource {
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Download(_) => "downloads automatically from GitHub",
+            Self::Bundled(_) => "included with Toolbox",
+        }
+    }
+}
+
+/// A cursor theme offered out of the box; `name` is its directory name.
+pub struct BuiltinCursor {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub source: CursorSource,
+}
+
+pub const BUILTIN_CURSORS: [BuiltinCursor; 3] = [
+    BuiltinCursor {
+        name: "Bibata-Modern-Classic",
+        label: "Bibata Modern Classic",
+        source: CursorSource::Download(
+            "https://github.com/ful1e5/Bibata_Cursor/releases/download/v2.0.7/Bibata-Modern-Classic.tar.xz",
+        ),
+    },
+    BuiltinCursor {
+        name: "Bibata-Modern-Ice",
+        label: "Bibata Modern Ice",
+        source: CursorSource::Download(
+            "https://github.com/ful1e5/Bibata_Cursor/releases/download/v2.0.7/Bibata-Modern-Ice.tar.xz",
+        ),
+    },
+    // KDE's Breeze cursors (GPL-2.0-or-later), see assets/cursors/README.md.
+    BuiltinCursor {
+        name: "Breeze",
+        label: "Breeze (KDE Plasma)",
+        source: CursorSource::Bundled("Breeze.tar.xz"),
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -424,6 +458,16 @@ impl Task {
             Self::Native { .. } | Self::UpgradeSystem => true,
             Self::Flatpak { .. } | Self::UpdateFlatpaks => scope == FlatpakScope::System,
             Self::Cursor { .. } => false,
+        }
+    }
+
+    /// Queue order: system updates run first, then Flatpak updates, then
+    /// everything else in the order the user chose (sorts are stable).
+    pub fn run_priority(&self) -> u8 {
+        match self {
+            Self::UpgradeSystem => 0,
+            Self::UpdateFlatpaks => 1,
+            _ => 2,
         }
     }
 
@@ -1063,7 +1107,8 @@ pub struct CursorTheme {
     pub name: String,
     pub label: String,
     pub installed: bool,
-    pub downloadable: bool,
+    /// How a built-in theme gets installed; `None` for themes found on disk.
+    pub note: Option<&'static str>,
 }
 
 fn icon_dirs() -> Vec<PathBuf> {
@@ -1096,11 +1141,11 @@ fn find_cursor_theme(name: &str) -> Option<PathBuf> {
 pub fn builtin_cursors() -> Vec<CursorTheme> {
     BUILTIN_CURSORS
         .iter()
-        .map(|(name, label, _)| CursorTheme {
-            name: (*name).into(),
-            label: (*label).into(),
+        .map(|c| CursorTheme {
+            name: c.name.into(),
+            label: c.label.into(),
             installed: false,
-            downloadable: true,
+            note: Some(c.source.note()),
         })
         .collect()
 }
@@ -1130,7 +1175,7 @@ pub fn discover_cursors() -> Vec<CursorTheme> {
                     label: name.replace(['_', '-'], " "),
                     name,
                     installed: true,
-                    downloadable: false,
+                    note: None,
                 });
             }
         }
@@ -1177,16 +1222,26 @@ fn apply_cursor(theme: &str, out: &Out) -> Result<(), String> {
             path.display()
         )),
         None => {
-            let url = BUILTIN_CURSORS
+            let builtin = BUILTIN_CURSORS
                 .iter()
-                .find(|(n, ..)| *n == theme)
-                .map(|(.., url)| *url)
-                .ok_or_else(|| {
-                    format!("{theme} is not installed and no download is known for it")
-                })?;
+                .find(|c| c.name == theme)
+                .ok_or_else(|| format!("{theme} is not installed and Toolbox doesn't ship it"))?;
             let icons = xdg_dir("XDG_DATA_HOME", ".local/share").join("icons");
-            let cache = xdg_dir("XDG_CACHE_HOME", ".cache").join(APP_ID);
-            install_cursor(theme, url, &icons, &cache, out)?;
+            match builtin.source {
+                CursorSource::Download(url) => {
+                    let cache = xdg_dir("XDG_CACHE_HOME", ".cache").join(APP_ID);
+                    let archive = download_cursor(theme, url, &cache, out)?;
+                    let result = install_cursor_archive(theme, &archive, &icons, out);
+                    let _ = fs::remove_file(&archive);
+                    result?;
+                }
+                CursorSource::Bundled(file) => {
+                    let archive = bundled_cursor_archive(file).ok_or_else(|| {
+                        format!("{file} is missing; reinstall Toolbox with `sudo make install`")
+                    })?;
+                    install_cursor_archive(theme, &archive, &icons, out)?;
+                }
+            }
         }
     }
 
@@ -1340,43 +1395,74 @@ fn env_cursor_overrides(user_dir: &Path) -> Vec<(PathBuf, String)> {
     hits
 }
 
-fn install_cursor(
-    theme: &str,
-    url: &str,
-    icons: &Path,
-    cache: &Path,
-    out: &Out,
-) -> Result<(), String> {
-    fs::create_dir_all(icons)
-        .and_then(|()| fs::create_dir_all(cache))
-        .map_err(|e| e.to_string())?;
-    let archive = cache.join(format!("{theme}.tar.xz"));
-    let staging = icons.join(format!(".{theme}.staging"));
-    let (Some(a), Some(s)) = (archive.to_str(), staging.to_str()) else {
-        return Err("home directory path is not valid UTF-8".into());
-    };
+/// Finds a cursor archive shipped with Toolbox: in the installed data dirs
+/// (`/usr/local/share`, `~/.local/share`, ...), next to the binary's prefix,
+/// or in the source tree when running from `target/`.
+fn bundled_cursor_archive(file: &str) -> Option<PathBuf> {
+    let rel = Path::new(APP_ID).join("cursors").join(file);
+    let data_dirs = env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let exe_share = env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("share")));
+    [xdg_dir("XDG_DATA_HOME", ".local/share")]
+        .into_iter()
+        .chain(
+            data_dirs
+                .split(':')
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from),
+        )
+        .chain(exe_share)
+        .map(|dir| dir.join(&rel))
+        .chain([Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/cursors")
+            .join(file)])
+        .find(|p| p.is_file())
+}
 
+/// Downloads a release archive into `cache` and returns its path.
+fn download_cursor(theme: &str, url: &str, cache: &Path, out: &Out) -> Result<PathBuf, String> {
+    fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+    let archive = cache.join(format!("{theme}.tar.xz"));
+    let a = archive.to_str().ok_or("cache path is not valid UTF-8")?;
     out.log(format!("Downloading {theme}…"));
     if has_cmd("curl") {
-        run_streamed(
-            &[
-                "curl",
-                "-fL",
-                "--retry",
-                "2",
-                "--silent",
-                "--show-error",
-                "-o",
-                a,
-                url,
-            ],
-            out,
-        )?;
+        let argv = [
+            "curl",
+            "-fL",
+            "--retry",
+            "2",
+            "--silent",
+            "--show-error",
+            "-o",
+            a,
+            url,
+        ];
+        run_streamed(&argv, out)?;
     } else if has_cmd("wget") {
         run_streamed(&["wget", "-q", "-O", a, url], out)?;
     } else {
         return Err("curl or wget is required to download cursor themes".into());
     }
+    Ok(archive)
+}
+
+/// Checks a `.tar.xz` holding `<theme>/...`, extracts it into a staging
+/// directory and moves the theme into `icons`.
+fn install_cursor_archive(
+    theme: &str,
+    archive: &Path,
+    icons: &Path,
+    out: &Out,
+) -> Result<(), String> {
+    fs::create_dir_all(icons).map_err(|e| e.to_string())?;
+    let staging = icons.join(format!(".{theme}.staging"));
+    let (Some(a), Some(s)) = (archive.to_str(), staging.to_str()) else {
+        return Err("path is not valid UTF-8".into());
+    };
     verify_archive(theme, a)?;
 
     let _ = fs::remove_dir_all(&staging);
@@ -1394,7 +1480,6 @@ fn install_cursor(
             Ok(())
         });
     let _ = fs::remove_dir_all(&staging);
-    let _ = fs::remove_file(&archive);
     result
 }
 
@@ -1533,8 +1618,17 @@ mod tests {
             tx,
             wake: Arc::new(|| {}),
         };
-        let (name, _, url) = BUILTIN_CURSORS[1];
-        let result = install_cursor(name, url, &root.join("icons"), &root.join("cache"), &out);
+        let BuiltinCursor {
+            name,
+            source: CursorSource::Download(url),
+            ..
+        } = BUILTIN_CURSORS[1]
+        else {
+            panic!("Bibata Modern Ice should be a download");
+        };
+        let archive = download_cursor(name, url, &root.join("cache"), &out);
+        let result =
+            archive.and_then(|a| install_cursor_archive(name, &a, &root.join("icons"), &out));
         let log: Vec<String> = rx
             .try_iter()
             .filter_map(|e| if let Event::Log(l) = e { Some(l) } else { None })
@@ -1548,6 +1642,47 @@ mod tests {
         );
         assert!(!root.join("icons").join(format!(".{name}.staging")).exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The bundled Breeze archive passes the safety checks and installs offline.
+    #[test]
+    fn installs_bundled_breeze() {
+        let root = env::temp_dir().join(format!("toolbox-breeze-{}", std::process::id()));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let out = Out {
+            tx,
+            wake: Arc::new(|| {}),
+        };
+        let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/cursors/Breeze.tar.xz");
+        install_cursor_archive("Breeze", &archive, &root.join("icons"), &out).unwrap();
+        assert!(root.join("icons/Breeze/cursors/left_ptr").exists());
+        assert!(root.join("icons/Breeze/index.theme").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn updates_run_first() {
+        let app = |label: &str| Task::Flatpak {
+            action: Action::Install,
+            label: label.into(),
+            id: format!("org.example.{label}"),
+        };
+        let mut queue = vec![
+            app("A"),
+            Task::UpdateFlatpaks,
+            app("B"),
+            Task::UpgradeSystem,
+        ];
+        queue.sort_by_key(Task::run_priority);
+        assert_eq!(
+            queue,
+            [
+                Task::UpgradeSystem,
+                Task::UpdateFlatpaks,
+                app("A"),
+                app("B")
+            ]
+        );
     }
 
     #[test]

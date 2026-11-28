@@ -100,7 +100,7 @@ impl Toolbox {
             tab: Tab::Apps,
             filter: String::new(),
             scope: FlatpakScope::System,
-            cursor_choice: engine::BUILTIN_CURSORS[0].0.to_owned(),
+            cursor_choice: engine::BUILTIN_CURSORS[0].name.to_owned(),
             logo: load_logo(ctx),
             cancel: Arc::new(AtomicBool::new(false)),
             tx,
@@ -232,6 +232,7 @@ impl Toolbox {
 
     /// Adds a task, or removes it if the identical task is already queued.
     /// A conflicting task (e.g. install vs. remove of the same app) is replaced.
+    /// Updates are kept at the front so the queue shows the real run order.
     fn toggle(&mut self, task: Task) {
         let locked = self.locked_len();
         if let Some(pos) = self.queue.iter().skip(locked).position(|t| *t == task) {
@@ -245,6 +246,7 @@ impl Toolbox {
             keep
         });
         self.queue.push(task);
+        self.queue[locked..].sort_by_key(Task::run_priority);
     }
 
     fn apply(&mut self, action: Option<Ui2>) {
@@ -454,8 +456,8 @@ impl Toolbox {
                         }
                         if theme.installed {
                             ui.colored_label(GREEN, "installed");
-                        } else if theme.downloadable {
-                            ui.weak("downloads automatically (Bibata v2.0.7, GitHub)");
+                        } else if let Some(note) = theme.note {
+                            ui.weak(note);
                         }
                         if current == theme.name {
                             ui.strong("· active");
@@ -585,6 +587,9 @@ impl Toolbox {
         });
         egui::CentralPanel::default().show_inside(ui, |ui| {
             ui.heading(format!("Queue ({})", self.queue.len()));
+            if self.queue.iter().any(|t| t.run_priority() < 2) {
+                ui.small("System and Flatpak updates always run first.");
+            }
             ui.separator();
             if self.queue.is_empty() {
                 ui.weak("Nothing queued yet. Pick apps, a cursor theme or system updates, then run them all in one go.");
@@ -600,10 +605,14 @@ impl Toolbox {
                             if ui.small_button("✖").on_hover_text("Remove").clicked() {
                                 op = Some((i, 0));
                             }
-                            if ui.add_enabled(i + 1 < len, egui::Button::new("⬇").small()).clicked() {
+                            // Moves never cross the updates-first boundary.
+                            let same = |j: usize| self.queue[j].run_priority() == task.run_priority();
+                            let down = i + 1 < len && same(i + 1);
+                            let up = i > 0 && same(i - 1);
+                            if ui.add_enabled(down, egui::Button::new("⬇").small()).clicked() {
                                 op = Some((i, 1));
                             }
-                            if ui.add_enabled(i > 0, egui::Button::new("⬆").small()).clicked() {
+                            if ui.add_enabled(up, egui::Button::new("⬆").small()).clicked() {
                                 op = Some((i, -1));
                             }
                         });
@@ -620,6 +629,7 @@ impl Toolbox {
             }
         });
         if run_now {
+            self.queue.sort_by_key(Task::run_priority);
             self.start_run(self.queue.clone(), true);
         }
     }

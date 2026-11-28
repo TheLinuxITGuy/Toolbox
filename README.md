@@ -17,11 +17,11 @@ Written in Rust with egui/eframe (OpenGL, Wayland + X11). The command and instal
 
 ## Features
 
-- **Action queue.** Add Install/Remove for any app (system package or Flatpak), a cursor theme, *Update system* and *Update Flatpaks*. You can reorder items (⬆/⬇), remove them (✖) or clear the queue, then press **Apply / Run Queue**. The run panel shows each step's live state, a progress bar and a full log. *Stop after current step* lets you cancel cleanly. Steps that succeeded leave the queue; failed steps stay so you can retry them.
+- **Action queue.** Add Install/Remove for any app (system package or Flatpak), a cursor theme, *Update system* and *Update Flatpaks*. You can reorder items (⬆/⬇), remove them (✖) or clear the queue, then press **Apply / Run Queue**. *Update system* and *Update Flatpaks* always run first, so apps install onto an up-to-date system. The run panel shows each step's live state, a progress bar and a full log. *Stop after current step* lets you cancel cleanly. Steps that succeeded leave the queue; failed steps stay so you can retry them.
 - **One authentication per run.** Every privileged step goes to a single helper process started with `pkexec` (see below).
 - **Installed-state detection** runs on a background thread at startup and after each run, using `pacman -Qq`, `dpkg-query` or `rpm -qa`, plus `flatpak list`. Each row shows only the actions that make sense, and installed apps get a ⏵ Launch button.
 - **User-editable app list** (`apps_config.csv`), with *Edit* and *Reload* buttons in the Apps tab.
-- **Cursor themes.** Bibata Modern Classic and Bibata Modern Ice are built in, and every cursor theme already on the system is listed too. You can queue a theme or apply it immediately.
+- **Cursor themes.** Bibata Modern Classic, Bibata Modern Ice and KDE's Breeze are built in, and every cursor theme already on the system is listed too. Breeze ships with Toolbox, so it installs offline. You can queue a theme or apply it immediately.
 
 ## Install (step by step)
 
@@ -115,7 +115,7 @@ Open your app menu and search for **TLIG Toolbox**. If it doesn't show up straig
 
 1. **Pick apps.** On the **Apps** tab, click **Install** or **Remove** next to any app. Each one goes into the **Queue** on the right instead of running straight away. Use the search box to find apps quickly.
 2. **Add extras (optional).** On the **Cursor** tab, choose a cursor theme and click **Add to queue**. On the **System** tab, you can queue **system update** and **Flatpak update**.
-3. **Check the queue.** Use ⬆ ⬇ to change the order, ✖ to remove an item, or **Clear** to start over.
+3. **Check the queue.** Use ⬆ ⬇ to change the order, ✖ to remove an item, or **Clear** to start over. System and Flatpak updates always stay at the top, because they run first.
 4. **Run it.** Click **Apply / Run Queue**. Enter your password **once** when asked. Toolbox then works through the whole list by itself.
 5. **Watch the progress.** Each step shows ✔ when done or ✖ if it failed, and the **Log** at the bottom shows what's happening. When it finishes, click **Done — back to queue**. Anything that failed stays in the queue so you can try again.
 
@@ -213,7 +213,7 @@ In either mode, the first Flatpak step makes sure Flatpak itself is installed (t
 
 Cursor themes never need root:
 
-1. If the theme isn't already installed in any icon directory (`~/.local/share/icons`, `~/.icons`, `$XDG_DATA_DIRS/icons`), the pinned Bibata v2.0.7 archive is downloaded with curl or wget.
+1. If the theme isn't already installed in any icon directory (`~/.local/share/icons`, `~/.icons`, `$XDG_DATA_DIRS/icons`), Toolbox gets its archive. Bibata themes are downloaded from the pinned v2.0.7 release with curl or wget. **Breeze** is bundled in [`assets/cursors/`](assets/cursors/README.md) (557 KB, KDE's unmodified theme, GPL-2.0-or-later) and installed by `make install` into `share/linux-toolbox/cursors/`, so it needs no download.
 2. The archive is checked before extraction. Every entry must be under `<Theme>/`, with no absolute paths, no `..` and no symlinks pointing outside the theme.
 3. It is extracted into a staging directory and then moved into `~/.local/share/icons/<Theme>`.
 4. The theme is applied through every mechanism that exists on the system:

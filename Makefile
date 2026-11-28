@@ -17,6 +17,7 @@ BIN       := target/release/$(APP)
 BINDIR  = $(PREFIX)/bin
 APPDIR  = $(PREFIX)/share/applications
 ICONDIR = $(PREFIX)/share/icons/hicolor/scalable/apps
+DATADIR = $(PREFIX)/share/$(APP)
 
 .PHONY: all build test install uninstall install-user uninstall-user purge-user-data clean
 
@@ -36,6 +37,7 @@ install: $(BIN)
 	install -Dm755 $(BIN) $(DESTDIR)$(BINDIR)/$(APP)
 	sed 's|@BINDIR@|$(BINDIR)|g' $(APP).desktop | install -Dm644 /dev/stdin $(DESTDIR)$(APPDIR)/$(APP).desktop
 	install -Dm644 $(APP).svg $(DESTDIR)$(ICONDIR)/$(APP).svg
+	install -Dm644 -t $(DESTDIR)$(DATADIR)/cursors assets/cursors/Breeze.tar.xz assets/cursors/Breeze-COPYING assets/cursors/Breeze-COPYING-ICONS assets/cursors/README.md
 	@if [ "$(SKIP_POLKIT)" != 1 ]; then \
 		sed 's|@BINDIR@|$(BINDIR)|g' $(APP).policy | install -Dm644 /dev/stdin $(DESTDIR)$(POLKITDIR)/$(POLICY); \
 		echo "installed polkit policy $(DESTDIR)$(POLKITDIR)/$(POLICY)"; \
@@ -46,6 +48,7 @@ install: $(BIN)
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/$(APP) $(DESTDIR)$(APPDIR)/$(APP).desktop $(DESTDIR)$(ICONDIR)/$(APP).svg
+	rm -rf $(DESTDIR)$(DATADIR)
 	@if [ "$(SKIP_POLKIT)" != 1 ]; then rm -f $(DESTDIR)$(POLKITDIR)/$(POLICY); fi
 	-@update-desktop-database -q $(DESTDIR)$(APPDIR) 2>/dev/null || true
 	-@gtk-update-icon-cache -qtf $(DESTDIR)$(PREFIX)/share/icons/hicolor 2>/dev/null || true

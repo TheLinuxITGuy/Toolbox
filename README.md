@@ -16,7 +16,7 @@ A fast Rust desktop app for installing or removing apps, changing your mouse cur
 ## ✨ What It Does
 
 - **Home** with three quick tasks (install apps, set up a new computer, make your battery last), your computer at a glance, and recent activity
-- **Apps** to install or remove native packages and Flatpaks, with a floating queue pill when items are staged
+- **Apps** to install native packages and Flatpaks, or remove any installed app (native, Flatpak, or snap) that shows up in your app menu, with a floating queue pill when items are staged
 - **Recipes** for one-click admin playbooks (updates, Bluetooth, TLP, Powertop, and more)
 - **Cursor** to apply a Bibata theme or the KDE Plasma cursor on GNOME or Omarchy (Hyprland) immediately, or stage it with app installs and removes
 - **System** page with live processor, memory, and storage details
@@ -44,7 +44,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ## 📖 Usage
 
 1. Use the tabs along the top: **Home**, **Apps**, **Recipes**, **Cursor**, or **System**
-2. On **Apps**, switch **Install** or **Uninstall**, then stage what you need
+2. On **Apps**, switch **Install** or **Uninstall**, then stage what you need. **Uninstall** lists every app with a launcher, including ones your distro preinstalled. On Debian and Ubuntu, Toolbox won't remove an app if apt would also have to remove other packages that depend on it, such as your desktop's metapackage
 3. On **Recipes**, stage the playbooks you want to run
 4. On **Cursor**, **Use ... now** installs a Bibata theme or the KDE Plasma cursor if needed and sets it immediately. **Add to queue** adds that theme to the queue so it runs in one shot with installs and removes
 5. When the queue pill appears, click **Review & run**, enter your password when a queued task needs it, and follow progress in the drawer on the right (then Close when it says All done)

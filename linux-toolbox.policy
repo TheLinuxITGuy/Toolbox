@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Gives the pkexec prompt a clear message. The exec.path annotation
+     names the exact binary. One prompt per queue run: the helper stays
+     alive for the whole run, so no credential caching is needed. -->
+<policyconfig>
+  <action id="io.github.linuxtoolbox.helper">
+    <description>Run The Linux IT Guy Toolbox system tasks</description>
+    <message>The Linux IT Guy Toolbox needs administrator access to install, remove or update software</message>
+    <icon_name>linux-toolbox</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/linux-toolbox</annotate>
+  </action>
+</policyconfig>

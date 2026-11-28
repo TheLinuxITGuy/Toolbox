@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=TLIG Toolbox
+GenericName=App Installer & Desktop Tweaks
+Comment=Queue app installs, removals, updates and cursor themes, then run them in one batch
+Exec=@BINDIR@/linux-toolbox
+Icon=linux-toolbox
+Terminal=false
+Categories=System;PackageManager;
+Keywords=install;remove;flatpak;package;cursor;theme;update;
+StartupNotify=true
+StartupWMClass=linux-toolbox

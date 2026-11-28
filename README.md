@@ -1,6 +1,17 @@
-# The Linux IT Guy Toolbox
+# 🧰 The Linux IT Guy Toolbox
 
-A small, fast GUI for Arch, Debian/Ubuntu and Fedora. Pick apps to install or remove, cursor themes and system updates, put them in a queue, then run the whole queue at once. You only have to enter your password once per run.
+![GitHub Release](https://img.shields.io/github/v/release/TheLinuxITGuy/Toolbox?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
+![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/TheLinuxITGuy/Toolbox/total?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
+
+A fast Rust desktop app for installing or removing apps, changing your mouse cursor, and running Linux admin tasks with one click.
+
+![Apps](Screenshot/readme-apps-dark.png)
+
+> [!NOTE]
+> #### Supported Distros
+> ![Static Badge](https://img.shields.io/badge/Arch-%230B0E13?style=for-the-badge&logo=arch%20linux&logoColor=%234285F4)
+> ![Static Badge](https://img.shields.io/badge/Debian-%230B0E13?style=for-the-badge&logo=debian&logoColor=%234285F4)
+> ![Static Badge](https://img.shields.io/badge/Fedora-%230B0E13?style=for-the-badge&logo=fedora&logoColor=%234285F4)
 
 Written in Rust with egui/eframe (OpenGL, Wayland + X11). The command and install names stay `linux-toolbox`. The logo shown in the app is `logo.png`, embedded at build time. Source: two files, `src/main.rs` (UI) and `src/engine.rs` (everything else).
 
@@ -113,11 +124,6 @@ Cursor themes never need root:
 
 Running apps usually need a restart to pick up the new cursor. **COSMIC** reads the cursor theme only when the compositor starts (it has no live setting for it), so you have to log out and back in; the Cursor tab says so when the running session still shows the old theme.
 
-### Responsiveness
-
-The UI thread never blocks:
-
-- Scans, runs, downloads and the pkexec helper all live on worker threads and report back through an `mpsc` channel that triggers a repaint.
-- Child output is read from one merged stdout/stderr pipe; ANSI codes and `\r` progress redraws are cleaned up before reaching the log.
-- The log is a capped ring buffer, and only the visible rows are drawn.
-- The CSV is parsed once at startup; per-distro packages and search keys are worked out in advance, so drawing a frame copies almost no data.
+>[!NOTE]
+> - Some apps are better as Flatpaks on certain distros
+> - Optional packages may not be in all default repositories

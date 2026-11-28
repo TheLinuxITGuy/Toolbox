@@ -2,7 +2,7 @@
 name = "linux-toolbox"
 version = "1.5.0"
 edition = "2024"
-rust-version = "1.87" # std::io::pipe
+rust-version = "1.92" # required by eframe 0.34
 description = "The Linux IT Guy Toolbox: queue-based app installer and desktop tweaker for Arch, Debian and Fedora"
 license = "MIT"
 

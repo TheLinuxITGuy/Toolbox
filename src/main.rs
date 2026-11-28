@@ -3564,7 +3564,11 @@ mod tests {
         let mut snap = sample_removable("Firefox Web Browser", "firefox", false);
         snap.source = RemovableSource::Snap;
         let snap_cmd = removable_remove_command(&base, &snap).expect("snap");
-        assert!(snap_cmd.windows(2).any(|pair| pair == ["--snap", "firefox"]));
+        assert!(
+            snap_cmd
+                .windows(2)
+                .any(|pair| pair == ["--snap", "firefox"])
+        );
         assert_eq!(snap_cmd.last().map(String::as_str), Some("remove"));
         crate::validate::validate_main_sh_argv(&snap_cmd[2..]).expect("valid argv");
 

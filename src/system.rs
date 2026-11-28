@@ -243,10 +243,8 @@ impl RemovableApp {
 }
 
 /// Directories whose `.desktop` files belong to native packages.
-const NATIVE_APPLICATION_DIRS: &[&str] = &[
-    "/usr/share/applications",
-    "/usr/local/share/applications",
-];
+const NATIVE_APPLICATION_DIRS: &[&str] =
+    &["/usr/share/applications", "/usr/local/share/applications"];
 
 /// snapd exports one `<snap>_<app>.desktop` file per graphical snap app here.
 const SNAP_APPLICATION_DIR: &str = "/var/lib/snapd/desktop/applications";
@@ -371,7 +369,9 @@ fn scan_native_apps(package_manager: PackageManager) -> Result<Vec<RemovableApp>
         .filter_map(|path| {
             let contents = fs::read_to_string(&path).ok()?;
             let entry = parse_desktop_entry(&contents);
-            entry.is_visible_app().then_some(DesktopCandidate { path, entry })
+            entry
+                .is_visible_app()
+                .then_some(DesktopCandidate { path, entry })
         })
         .collect();
     if candidates.is_empty() {
@@ -466,7 +466,10 @@ fn pick_desktop_for_package<'a>(
             3
         } else if stem.ends_with(&format!("-{package}")) {
             2
-        } else if stem.to_ascii_lowercase().contains(&package.to_ascii_lowercase()) {
+        } else if stem
+            .to_ascii_lowercase()
+            .contains(&package.to_ascii_lowercase())
+        {
             1
         } else {
             0
@@ -535,7 +538,11 @@ fn parse_pacman_owners(stdout: &str) -> HashMap<PathBuf, String> {
         let Some((path, rest)) = line.split_once(" is owned by ") else {
             continue;
         };
-        if let Some(package) = rest.split_whitespace().next().filter(|p| is_package_name(p)) {
+        if let Some(package) = rest
+            .split_whitespace()
+            .next()
+            .filter(|p| is_package_name(p))
+        {
             owners.insert(PathBuf::from(path.trim()), package.to_owned());
         }
     }
@@ -563,7 +570,11 @@ fn rpm_owners(paths: &[&str]) -> Result<HashMap<PathBuf, String>, String> {
         else {
             continue;
         };
-        if let Some(name) = stdout.lines().map(str::trim).find(|name| is_package_name(name)) {
+        if let Some(name) = stdout
+            .lines()
+            .map(str::trim)
+            .find(|name| is_package_name(name))
+        {
             owners.insert(PathBuf::from(path), name.to_owned());
         }
     }
@@ -950,7 +961,10 @@ mod tests {
     #[test]
     fn split_flatpak_list_row_handles_tab_and_spaces() {
         assert_eq!(
-            split_flatpak_list_row("org.gimp.GIMP\tGNU Image Manipulation Program\tsystem", true),
+            split_flatpak_list_row(
+                "org.gimp.GIMP\tGNU Image Manipulation Program\tsystem",
+                true
+            ),
             ("org.gimp.GIMP", "GNU Image Manipulation Program", "system")
         );
         assert_eq!(
@@ -971,7 +985,10 @@ mod tests {
         assert_eq!(apps.len(), 2);
         let gimp = apps.iter().find(|a| a.detail == "org.gimp.GIMP").unwrap();
         assert!(gimp.system_wide, "a system copy means removal needs root");
-        let spotify = apps.iter().find(|a| a.detail == "com.spotify.Client").unwrap();
+        let spotify = apps
+            .iter()
+            .find(|a| a.detail == "com.spotify.Client")
+            .unwrap();
         assert!(!spotify.system_wide);
         assert_eq!(spotify.source, RemovableSource::Flatpak);
     }
@@ -987,7 +1004,10 @@ mod tests {
              dpkg-query: no path found matching pattern /usr/share/applications/x.desktop\n",
         );
         let get = |p: &str| owners.get(Path::new(p)).map(String::as_str);
-        assert_eq!(get("/usr/share/applications/firefox-esr.desktop"), Some("firefox-esr"));
+        assert_eq!(
+            get("/usr/share/applications/firefox-esr.desktop"),
+            Some("firefox-esr")
+        );
         assert_eq!(get("/usr/share/applications/wine.desktop"), Some("wine32"));
         assert_eq!(
             get("/usr/share/applications/libreoffice-startcenter.desktop"),
@@ -1004,7 +1024,9 @@ mod tests {
              error: No package owns /usr/share/applications/x.desktop\n",
         );
         assert_eq!(
-            owners.get(Path::new("/usr/share/applications/vlc.desktop")).map(String::as_str),
+            owners
+                .get(Path::new("/usr/share/applications/vlc.desktop"))
+                .map(String::as_str),
             Some("vlc")
         );
         assert_eq!(owners.len(), 1);
@@ -1012,9 +1034,8 @@ mod tests {
 
     #[test]
     fn desktop_visibility_honours_hidden_and_type() {
-        let visible = |body: &str| {
-            parse_desktop_entry(&format!("[Desktop Entry]\n{body}")).is_visible_app()
-        };
+        let visible =
+            |body: &str| parse_desktop_entry(&format!("[Desktop Entry]\n{body}")).is_visible_app();
         assert!(visible("Type=Application\nName=A\n"));
         assert!(visible("Name=A\n"));
         assert!(!visible("Type=Link\nName=A\n"));
@@ -1052,7 +1073,10 @@ mod tests {
         let write = |name: &str, body: &str| {
             fs::write(dir.join(name), format!("[Desktop Entry]\n{body}")).unwrap();
         };
-        write("firefox_firefox.desktop", "Name=Firefox Web Browser\nExec=firefox\n");
+        write(
+            "firefox_firefox.desktop",
+            "Name=Firefox Web Browser\nExec=firefox\n",
+        );
         write("firefox_geckodriver.desktop", "Name=Gecko\n");
         write("snapd-helper_x.desktop", "Name=X\nNoDisplay=true\n");
         write("Bad_Name.desktop", "Name=Bad\n");

@@ -647,7 +647,14 @@ mod tests {
             "remove",
         ];
         assert!(check(&system_gimp).is_ok());
-        let native = ["--label", "x", "--package", "x", "--system-flatpak", "remove"];
+        let native = [
+            "--label",
+            "x",
+            "--package",
+            "x",
+            "--system-flatpak",
+            "remove",
+        ];
         assert!(check(&native).is_err(), "--system-flatpak needs a flatpak");
         assert!(check(&["--label", "x", "--snap", "Bad_Name", "remove"]).is_err());
         assert!(check(&["--label", "x", "--snap", "-x", "remove"]).is_err());
@@ -668,7 +675,16 @@ mod tests {
         for good in ["firefox", "thunderbird", "code", "gnome-42-2204", "7zip"] {
             assert!(is_snap_name(good), "{good}");
         }
-        for bad in ["", "-firefox", "firefox-", "fire--fox", "Firefox", "fire_fox", "123", "a;b"] {
+        for bad in [
+            "",
+            "-firefox",
+            "firefox-",
+            "fire--fox",
+            "Firefox",
+            "fire_fox",
+            "123",
+            "a;b",
+        ] {
             assert!(!is_snap_name(bad), "{bad}");
         }
         assert!(!is_snap_name(&"a".repeat(41)));

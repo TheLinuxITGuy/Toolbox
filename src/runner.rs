@@ -80,8 +80,8 @@ pub fn run_tasks(
             continue;
         };
 
-        let stdin_secret = (needs_sudo && command_needs_privileges(&task.command))
-            .then_some(password.as_str());
+        let stdin_secret =
+            (needs_sudo && command_needs_privileges(&task.command)).then_some(password.as_str());
         let status = spawn_streaming(program, args, stdin_secret, |line| {
             let _ = tx.send(RunnerMessage::Log(redact_secret(line, &password)));
         });
@@ -156,8 +156,14 @@ fn spawn_streaming(
     // the child; lines come back here (unredacted) to be handled in order.
     let (line_tx, line_rx) = mpsc::channel::<String>();
     let readers: Vec<_> = [
-        child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-        child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
     ]
     .into_iter()
     .flatten()
@@ -839,7 +845,10 @@ mod tests {
         .expect("spawn bash");
         assert!(status.success());
         assert!(lines.contains(&"len:7".to_owned()), "{lines:?}");
-        assert!(lines.contains(&"oops".to_owned()), "stderr is streamed: {lines:?}");
+        assert!(
+            lines.contains(&"oops".to_owned()),
+            "stderr is streamed: {lines:?}"
+        );
         assert!(
             lines.contains(&"100%".to_owned()),
             "carriage-return progress keeps its final state: {lines:?}"

@@ -23,33 +23,137 @@ Written in Rust with egui/eframe (OpenGL, Wayland + X11). The command and instal
 - **User-editable app list** (`apps_config.csv`), with *Edit* and *Reload* buttons in the Apps tab.
 - **Cursor themes.** Bibata Modern Classic and Bibata Modern Ice are built in, and every cursor theme already on the system is listed too. You can queue a theme or apply it immediately.
 
-## Build & install
+## Install (step by step)
 
-You need Rust ≥ 1.87 ([rustup](https://rustup.rs) recommended), a C linker, polkit (`pkexec`), plus `curl` and `xz` to download cursor themes. Flatpak is installed automatically the first time you queue a Flatpak.
+New to Linux? No problem. Follow these steps in order. You copy each command, paste it into a terminal and press **Enter**. It takes about 10 minutes, mostly waiting for the first build.
 
-| Distro | Dependencies |
+### Step 1: Open a terminal
+
+Open your app menu, search for **Terminal** and open it. You can also press **Ctrl + Alt + T** on most desktops.
+
+> [!TIP]
+> To paste into a terminal, use **Ctrl + Shift + V** (plain Ctrl + V doesn't work in most terminals).
+
+### Step 2: Install the tools Toolbox needs
+
+Pick **your** distro and run only that one command. Not sure which you have? Run `cat /etc/os-release` and look at the `NAME=` line.
+
+**Arch, Manjaro, EndeavourOS, CachyOS**
+
+```bash
+sudo pacman -S --needed git base-devel rust polkit curl xz
+```
+
+**Debian, Ubuntu, Pop!_OS, Linux Mint, Zorin**
+
+```bash
+sudo apt update && sudo apt install -y git build-essential curl xz-utils pkexec
+```
+
+**Fedora, Nobara**
+
+```bash
+sudo dnf install -y git rust cargo gcc make polkit curl xz
+```
+
+When it asks for your password, type it and press **Enter**. Nothing shows on screen while you type. That's normal.
+
+### Step 3: Install Rust (Debian, Ubuntu, Pop!_OS, Mint and Zorin only)
+
+The Rust version in these distros' app stores is often too old, so install the official one instead. Arch and Fedora users can skip to Step 4.
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+```
+
+Then load it into this terminal:
+
+```bash
+. "$HOME/.cargo/env"
+```
+
+### Step 4: Check Rust is ready
+
+```bash
+cargo --version
+```
+
+You should see something like `cargo 1.95.0`. The middle number must be **87 or higher**. If it's lower, do Step 3 even if you're on Arch or Fedora.
+
+### Step 5: Download Toolbox
+
+```bash
+cd ~ && git clone https://github.com/TheLinuxITGuy/Toolbox.git && cd Toolbox
+```
+
+This puts Toolbox in a folder called `Toolbox` in your home folder.
+
+### Step 6: Build it
+
+```bash
+make
+```
+
+The first build takes a few minutes while Rust downloads and compiles everything. It's finished when you see a line starting with `Finished` and get your prompt back.
+
+> [!IMPORTANT]
+> Run `make` **without** `sudo`.
+
+### Step 7: Install it
+
+```bash
+sudo make install
+```
+
+Enter your password if asked. When it says **The Linux IT Guy Toolbox installed**, you're done and can close the terminal.
+
+### Step 8: Open Toolbox
+
+Open your app menu and search for **TLIG Toolbox**. If it doesn't show up straight away, log out and back in.
+
+## Using Toolbox
+
+1. **Pick apps.** On the **Apps** tab, click **Install** or **Remove** next to any app. Each one goes into the **Queue** on the right instead of running straight away. Use the search box to find apps quickly.
+2. **Add extras (optional).** On the **Cursor** tab, choose a cursor theme and click **Add to queue**. On the **System** tab, you can queue **system update** and **Flatpak update**.
+3. **Check the queue.** Use ⬆ ⬇ to change the order, ✖ to remove an item, or **Clear** to start over.
+4. **Run it.** Click **Apply / Run Queue**. Enter your password **once** when asked. Toolbox then works through the whole list by itself.
+5. **Watch the progress.** Each step shows ✔ when done or ✖ if it failed, and the **Log** at the bottom shows what's happening. When it finishes, click **Done — back to queue**. Anything that failed stays in the queue so you can try again.
+
+> [!TIP]
+> On COSMIC (Pop!_OS 24.04 and later), a new cursor theme appears after you **log out and back in**.
+
+## Update to a new version
+
+Open a terminal and run:
+
+```bash
+cd ~/Toolbox && git pull && make && sudo make install
+```
+
+## Uninstall
+
+```bash
+cd ~/Toolbox && sudo make uninstall
+```
+
+This keeps your app list and cursor themes. To remove those too, also run `make purge-user-data`. After that you can delete the `~/Toolbox` folder.
+
+## Troubleshooting
+
+| Problem | Fix |
 |---|---|
-| Arch | `sudo pacman -S --needed rustup base-devel polkit curl xz && rustup default stable` |
-| Debian / Ubuntu / Pop!_OS | `sudo apt install build-essential pkexec curl xz-utils` + rustup (distro `cargo` is often too old for edition 2024) |
-| Fedora | `sudo dnf install rust cargo gcc polkit curl xz` |
+| `cargo: command not found` | Run `. "$HOME/.cargo/env"` or open a new terminal. If it still happens, do Step 3. |
+| Build fails with `requires rustc 1.87` or `edition2024` | Your Rust is too old. Do Step 3, then run `make` again. |
+| `error: target/release/linux-toolbox not found` | You ran `sudo make install` before building. Run `make` first (without `sudo`). |
+| No password window appears when you run the queue | Your desktop needs a polkit agent. Every major desktop has one, but minimal window managers like Hyprland or Sway need one installed, such as `hyprpolkitagent` or `polkit-gnome`. |
+| A step failed | Click **Copy** above the log and paste it into a [GitHub issue](https://github.com/TheLinuxITGuy/Toolbox/issues). |
 
-Then, the same steps on every distro:
+## Other install options
 
-```bash
-make                 # build as your normal user
-sudo make install    # /usr/local + polkit policy + .desktop + icon
-```
-
-The app now appears in your application menu as **TLIG Toolbox** and runs without a terminal.
-
-```bash
-sudo make uninstall      # removes binary, .desktop, icon, polkit policy
-make purge-user-data     # optional: also removes ~/.config/linux-toolbox, its cache and the cursor env file
-```
-
-To install for your user only, without root or the polkit policy (pkexec then shows its generic prompt), run `make install-user` / `make uninstall-user`, which install into `~/.local`. To build packages, use `DESTDIR=` and `PREFIX=`.
-
-Run the tests with `make test` or `cargo test -- --include-ignored`; the ignored test downloads a real Bibata archive into a temp directory.
+- **Just for your user (no sudo to install):** `make install-user` installs into `~/.local` instead, and `make uninstall-user` removes it. You'll see a generic password prompt during runs because the polkit policy isn't installed.
+- **From a release:** Download `Toolbox.tar.xz` from [Releases](https://github.com/TheLinuxITGuy/Toolbox/releases), extract it, then follow Steps 6–8 inside the `Toolbox` folder.
+- **Packagers:** `make install` honours `DESTDIR=` and `PREFIX=`.
+- **Tests:** `make test`, or `cargo test -- --include-ignored`. The ignored test downloads a real Bibata archive into a temp directory.
 
 ## `apps_config.csv`
 

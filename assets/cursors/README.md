@@ -9,7 +9,7 @@ The KDE Plasma **Breeze** cursor theme, by the KDE Visual Design Group.
 - Packed as `Breeze/…` in a reproducible `tar.xz` (sorted names, owner 0, mtime 0) so it installs offline instead of downloading KDE's whole 43 MB repository
 - License: GPL-2.0-or-later, see [`Breeze-COPYING`](Breeze-COPYING). KDE ships [`Breeze-COPYING-ICONS`](Breeze-COPYING-ICONS) (LGPL-3.0-or-later) alongside it
 
-This theme is a separate work that Toolbox installs as data into `~/.local/share/icons/Breeze`. It isn't compiled into the Toolbox binary, and Toolbox's own code license doesn't apply to it.
+This theme is a separate work that Toolbox installs as data into `~/.local/share/icons/Breeze` (linked from `~/.icons/Breeze`). It isn't compiled into the Toolbox binary, and Toolbox's own code license doesn't apply to it.
 
 To rebuild the archive from the pinned commit:
 

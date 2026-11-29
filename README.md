@@ -110,6 +110,8 @@ Multimedia,OBS Studio,obs-studio,com.obsproject.Studio,obs,
 ```
 ### Cursors
 
+Themes are installed to `~/.local/share/icons`. On Debian, Ubuntu and Linux Mint, X11 apps don't look there, so Toolbox also links the theme into `~/.icons` (it never replaces anything already there).
+
 Running apps usually need a restart to pick up the new cursor. **COSMIC** reads the cursor theme only when the compositor starts (it has no live setting for it), so you have to log out and back in; the Cursor tab says so when the running session still shows the old theme.
 
 >[!NOTE]

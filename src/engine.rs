@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, PipeReader, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
@@ -1245,6 +1245,26 @@ fn apply_cursor(theme: &str, out: &Out) -> Result<(), String> {
         }
     }
 
+    // Before the settings below: desktops load the cursor as soon as they change.
+    let mut reselected_after_link = false;
+    if let Some(path) = find_cursor_theme(theme) {
+        match link_for_xcursor(theme, &path, &home().join(".icons")) {
+            Ok(Some(link)) => {
+                out.log(format!(
+                    "Linked {} to {} so X11 apps can find it",
+                    link.display(),
+                    path.display()
+                ));
+                // Setting the same value again sends no change signal.
+                reselected_after_link = current_cursor_theme().as_deref() == Some(theme);
+            }
+            Ok(None) => {}
+            Err(e) => out.log(format!(
+                "⚠ X11 desktops such as Cinnamon may not find {theme}: {e}"
+            )),
+        }
+    }
+
     let mut applied: Vec<&str> = Vec::new();
     for (schema, label) in [
         ("org.gnome.desktop.interface", "GNOME/GTK settings"),
@@ -1302,12 +1322,14 @@ fn apply_cursor(theme: &str, out: &Out) -> Result<(), String> {
         data_icons.join("default/index.theme"),
         home().join(".icons/default/index.theme"),
     ] {
-        files_ok &= set_ini_key(&path, "Icon Theme", "Inherits", theme).is_ok();
+        // Cinnamon's Themes settings writes this header as `[icon theme]`.
+        files_ok &= set_ini_key(&path, "Icon Theme", true, "Inherits", theme).is_ok();
     }
     for gtk in ["gtk-3.0", "gtk-4.0"] {
         files_ok &= set_ini_key(
             &config.join(gtk).join("settings.ini"),
             "Settings",
+            false,
             "gtk-cursor-theme-name",
             theme,
         )
@@ -1349,7 +1371,41 @@ fn apply_cursor(theme: &str, out: &Out) -> Result<(), String> {
     } else {
         "Restart open apps to pick up the new cursor."
     });
+    if reselected_after_link {
+        out.log(format!(
+            "{theme} was already selected but couldn't be found before: log out and back in if the cursor doesn't change."
+        ));
+    }
     Ok(())
+}
+
+/// libXcursor on Debian, Ubuntu and Mint only searches `~/.icons` and
+/// `/usr/share/icons`, and silently falls back to the default theme otherwise.
+/// Links a theme installed anywhere else into `dot_icons` and returns the new
+/// link; `None` means it could already be found. Never replaces existing files.
+fn link_for_xcursor(
+    theme: &str,
+    installed: &Path,
+    dot_icons: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let parent = installed.parent();
+    if parent == Some(dot_icons) || parent == Some(Path::new("/usr/share/icons")) {
+        return Ok(None);
+    }
+    let link = dot_icons.join(theme);
+    if link.join("cursors").is_dir() {
+        return Ok(None);
+    }
+    if link.symlink_metadata().is_ok() {
+        return Err(format!(
+            "{} exists but has no cursors; remove it and try again",
+            link.display()
+        ));
+    }
+    fs::create_dir_all(dot_icons)
+        .and_then(|()| symlink(installed, &link))
+        .map_err(|e| format!("could not create {}: {e}", link.display()))?;
+    Ok(Some(link))
 }
 
 /// Sorts after the usual `NN-name.conf` files so it wins over stale settings.
@@ -1509,8 +1565,15 @@ fn verify_archive(theme: &str, archive: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Sets `key=value` inside `[section]`, preserving everything else in the file.
-fn set_ini_key(path: &Path, section: &str, key: &str, value: &str) -> io::Result<()> {
+/// Sets `key=value` inside every `[section]`, preserving everything else in the
+/// file. `any_case` also accepts section headers that differ only in case.
+fn set_ini_key(
+    path: &Path,
+    section: &str,
+    any_case: bool,
+    key: &str,
+    value: &str,
+) -> io::Result<()> {
     let old = fs::read_to_string(path).unwrap_or_default();
     let header = format!("[{section}]");
     let entry = format!("{key}={value}\n");
@@ -1523,9 +1586,9 @@ fn set_ini_key(path: &Path, section: &str, key: &str, value: &str) -> io::Result
                 out.push_str(&entry);
                 done = true;
             }
-            in_section = t == header;
+            in_section = t == header || (any_case && t.eq_ignore_ascii_case(&header));
             seen |= in_section;
-        } else if in_section && !done && t.split_once('=').is_some_and(|(k, _)| k.trim() == key) {
+        } else if in_section && t.split_once('=').is_some_and(|(k, _)| k.trim() == key) {
             out.push_str(&entry);
             done = true;
             continue;
@@ -1595,6 +1658,7 @@ mod tests {
         set_ini_key(
             &path,
             "Settings",
+            false,
             "gtk-cursor-theme-name",
             "Bibata-Modern-Ice",
         )
@@ -1605,6 +1669,76 @@ mod tests {
             "[Settings]\ngtk-theme-name=Adwaita\ngtk-cursor-theme-name=Bibata-Modern-Ice\n[Other]\nx=1\n"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Cinnamon's lowercase header is reused, and files that already got a
+    /// second section from older Toolbox versions end up consistent.
+    #[test]
+    fn ini_section_case_is_ignored_on_request() {
+        let dir = env::temp_dir().join(format!("toolbox-ini-case-{}", std::process::id()));
+        let path = dir.join("index.theme");
+        fs::create_dir_all(&dir).unwrap();
+        for (old, any_case, expected) in [
+            (
+                "[icon theme]\nInherits=Old\n",
+                true,
+                "[icon theme]\nInherits=Breeze\n",
+            ),
+            (
+                "[icon theme]\nInherits=Old\n\n[Icon Theme]\nInherits=Older\n",
+                true,
+                "[icon theme]\nInherits=Breeze\n\n[Icon Theme]\nInherits=Breeze\n",
+            ),
+            (
+                "[icon theme]\nInherits=Old\n",
+                false,
+                "[icon theme]\nInherits=Old\n\n[Icon Theme]\nInherits=Breeze\n",
+            ),
+        ] {
+            fs::write(&path, old).unwrap();
+            set_ini_key(&path, "Icon Theme", any_case, "Inherits", "Breeze").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn links_themes_where_xcursor_looks() {
+        let root = env::temp_dir().join(format!("toolbox-link-{}", std::process::id()));
+        let installed = root.join("data/icons/Breeze");
+        let dot_icons = root.join(".icons");
+        let link = dot_icons.join("Breeze");
+        fs::create_dir_all(installed.join("cursors")).unwrap();
+
+        // Created once (along with ~/.icons), then left alone.
+        let first = link_for_xcursor("Breeze", &installed, &dot_icons);
+        assert_eq!(first, Ok(Some(link.clone())));
+        assert_eq!(fs::read_link(&link).unwrap(), installed);
+        let again = link_for_xcursor("Breeze", &installed, &dot_icons);
+        assert_eq!(again, Ok(None));
+
+        // Themes libXcursor already finds need no link.
+        for dir in [dot_icons.as_path(), Path::new("/usr/share/icons")] {
+            let found = link_for_xcursor("Other", &dir.join("Other"), &dot_icons);
+            assert_eq!(found, Ok(None));
+        }
+        assert!(!dot_icons.join("Other").exists());
+
+        // A real theme of the same name is used as is.
+        fs::remove_file(&link).unwrap();
+        fs::create_dir_all(link.join("cursors")).unwrap();
+        let real = link_for_xcursor("Breeze", &installed, &dot_icons);
+        assert_eq!(real, Ok(None));
+        assert!(!link.is_symlink());
+
+        // Anything else in the way is reported, not replaced.
+        fs::remove_dir(link.join("cursors")).unwrap();
+        assert!(link_for_xcursor("Breeze", &installed, &dot_icons).is_err());
+        fs::remove_dir(&link).unwrap();
+        symlink(root.join("missing"), &link).unwrap();
+        assert!(link_for_xcursor("Breeze", &installed, &dot_icons).is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), root.join("missing"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// Downloads and unpacks a real Bibata archive into a temp dir:

@@ -3,7 +3,7 @@
 
 mod engine;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -73,6 +73,7 @@ struct Toolbox {
     filter: String,
     scope: FlatpakScope,
     cursor_choice: String,
+    cursor_icons: HashMap<String, egui::TextureHandle>,
     logo: Option<egui::TextureHandle>,
     cancel: Arc<AtomicBool>,
     tx: Sender<Event>,
@@ -101,6 +102,7 @@ impl Toolbox {
             filter: String::new(),
             scope: FlatpakScope::System,
             cursor_choice: engine::BUILTIN_CURSORS[0].name.to_owned(),
+            cursor_icons: HashMap::new(),
             logo: load_logo(ctx),
             cancel: Arc::new(AtomicBool::new(false)),
             tx,
@@ -171,6 +173,7 @@ impl Toolbox {
                 Event::Scanned(scan) => {
                     let mut scan = *scan;
                     self.cursors = std::mem::take(&mut scan.cursors);
+                    self.cursor_icons.clear();
                     self.scan = Some(scan);
                 }
             }
@@ -441,6 +444,19 @@ impl Toolbox {
             );
         }
         ui.add_space(6.0);
+        for theme in &self.cursors {
+            if let Some(p) = &theme.preview
+                && !self.cursor_icons.contains_key(&theme.name)
+            {
+                let image = egui::ColorImage::from_rgba_unmultiplied(p.size, &p.rgba);
+                let texture = ui.ctx().load_texture(
+                    format!("cursor-{}", theme.name),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.cursor_icons.insert(theme.name.clone(), texture);
+            }
+        }
         let mut pick = None;
         ScrollArea::vertical()
             .max_height(ui.available_height() - 120.0)
@@ -448,6 +464,15 @@ impl Toolbox {
             .show(ui, |ui| {
                 for theme in &self.cursors {
                     ui.horizontal(|ui| {
+                        // Drawn at half its pixel size, so it stays sharp on 2x screens.
+                        let icon = vec2(32.0, 32.0);
+                        match self.cursor_icons.get(&theme.name) {
+                            Some(t) => ui.add_sized(
+                                icon,
+                                egui::Image::new((t.id(), (t.size_vec2() * 0.5).min(icon))),
+                            ),
+                            None => ui.allocate_exact_size(icon, egui::Sense::hover()).1,
+                        };
                         if ui
                             .radio(self.cursor_choice == theme.name, &theme.label)
                             .clicked()

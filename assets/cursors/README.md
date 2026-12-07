@@ -19,3 +19,10 @@ tar -xzf breeze.tar.gz breeze-a49f1f8281a25460a88b436e75a46de3afcb9961/cursors/B
 cd breeze-a49f1f8281a25460a88b436e75a46de3afcb9961/cursors/Breeze
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - Breeze | xz -9e > Breeze.tar.xz
 ```
+
+## Previews (`previews/*.png`)
+
+The arrow pointer (`left_ptr`, 48 px size) of each built-in theme, shown in the Cursor tab before the theme is
+installed. They come from the same files Toolbox installs, so they keep those themes' licenses: Breeze as above,
+and [Bibata](https://github.com/ful1e5/Bibata_Cursor) v2.0.7 by Abdulkaiz Khatri, GPL-3.0. To rebuild them, unpack
+the three themes into one folder and run `TOOLBOX_THEMES=/that/folder cargo test write_builtin_previews -- --ignored`.

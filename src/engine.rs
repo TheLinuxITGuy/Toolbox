@@ -1109,6 +1109,65 @@ pub struct CursorTheme {
     pub installed: bool,
     /// How a built-in theme gets installed; `None` for themes found on disk.
     pub note: Option<&'static str>,
+    /// The theme's arrow pointer, shown next to its name.
+    pub preview: Option<Arc<CursorImage>>,
+}
+
+/// A cursor image as straight-alpha RGBA.
+#[derive(Debug)]
+pub struct CursorImage {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
+}
+
+/// Reads a theme's arrow pointer (XCursor format): the first frame of the image
+/// nearest 48 px, which the list draws at 24 px so it stays sharp on 2x screens.
+pub fn cursor_preview(theme_dir: &Path) -> Option<CursorImage> {
+    let data = ["left_ptr", "default"]
+        .iter()
+        .find_map(|n| fs::read(theme_dir.join("cursors").join(n)).ok())?;
+    let word = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    if data.get(..4)? != b"Xcur" {
+        return None;
+    }
+    let toc = word(4)? as usize;
+    let (_, pos) = (0..(word(12)? as usize).min(4096))
+        .filter_map(|i| {
+            let entry = toc + i * 12;
+            (word(entry)? == 0xfffd_0002).then_some((word(entry + 4)?, word(entry + 8)? as usize))
+        })
+        .min_by_key(|&(size, _)| (size.abs_diff(48), u32::MAX - size))?;
+    let (w, h) = (word(pos + 16)? as usize, word(pos + 20)? as usize);
+    if w == 0 || h == 0 || w > 256 || h > 256 {
+        return None;
+    }
+    // Pixels are premultiplied little-endian ARGB.
+    let rgba = data
+        .get(pos + 36..pos + 36 + w * h * 4)?
+        .chunks_exact(4)
+        .flat_map(|p| {
+            let a = u32::from(p[3]);
+            let c = |v: u8| (u32::from(v) * 255).checked_div(a).unwrap_or(0).min(255) as u8;
+            [c(p[2]), c(p[1]), c(p[0]), p[3]]
+        })
+        .collect();
+    Some(CursorImage { size: [w, h], rgba })
+}
+
+/// The preview shipped for a built-in theme that isn't installed yet.
+fn bundled_preview(name: &str) -> Option<CursorImage> {
+    let path = bundled_cursor_archive(&format!("previews/{name}.png"))?;
+    let mut decoder = png::Decoder::new(BufReader::new(fs::File::open(path).ok()?))
+        .read_info()
+        .ok()?;
+    let mut rgba = vec![0; decoder.output_buffer_size()?];
+    let info = decoder.next_frame(&mut rgba).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    rgba.truncate(info.buffer_size());
+    let size = [info.width as usize, info.height as usize];
+    Some(CursorImage { size, rgba })
 }
 
 fn icon_dirs() -> Vec<PathBuf> {
@@ -1146,6 +1205,7 @@ pub fn builtin_cursors() -> Vec<CursorTheme> {
             label: c.label.into(),
             installed: false,
             note: Some(c.source.note()),
+            preview: bundled_preview(c.name).map(Arc::new),
         })
         .collect()
 }
@@ -1154,7 +1214,10 @@ pub fn builtin_cursors() -> Vec<CursorTheme> {
 pub fn discover_cursors() -> Vec<CursorTheme> {
     let mut themes = builtin_cursors();
     for t in &mut themes {
-        t.installed = find_cursor_theme(&t.name).is_some();
+        if let Some(dir) = find_cursor_theme(&t.name) {
+            t.installed = true;
+            t.preview = cursor_preview(&dir).map(Arc::new).or(t.preview.take());
+        }
     }
     let mut seen: HashSet<String> = themes.iter().map(|t| t.name.clone()).collect();
     let mut found = Vec::new();
@@ -1176,6 +1239,7 @@ pub fn discover_cursors() -> Vec<CursorTheme> {
                     name,
                     installed: true,
                     note: None,
+                    preview: cursor_preview(&entry.path()).map(Arc::new),
                 });
             }
         }
@@ -1791,7 +1855,38 @@ mod tests {
         install_cursor_archive("Breeze", &archive, &root.join("icons"), &out).unwrap();
         assert!(root.join("icons/Breeze/cursors/left_ptr").exists());
         assert!(root.join("icons/Breeze/index.theme").exists());
+        let preview = cursor_preview(&root.join("icons/Breeze")).unwrap();
+        assert_eq!(preview.rgba.len(), preview.size[0] * preview.size[1] * 4);
+        assert!(preview.rgba.chunks(4).any(|p| p[3] == 255));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn builtin_previews_are_shipped() {
+        for c in &BUILTIN_CURSORS {
+            assert!(bundled_preview(c.name).is_some(), "{}", c.name);
+        }
+    }
+
+    /// Rebuilds `assets/cursors/previews/` from unpacked themes:
+    /// `TOOLBOX_THEMES=/dir cargo test write_builtin_previews -- --ignored`
+    #[test]
+    #[ignore = "maintainer tool"]
+    fn write_builtin_previews() {
+        let src = PathBuf::from(env::var("TOOLBOX_THEMES").unwrap());
+        let dest = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/cursors/previews");
+        fs::create_dir_all(&dest).unwrap();
+        for c in &BUILTIN_CURSORS {
+            let p = cursor_preview(&src.join(c.name)).unwrap();
+            let file = fs::File::create(dest.join(format!("{}.png", c.name))).unwrap();
+            let mut enc = png::Encoder::new(file, p.size[0] as u32, p.size[1] as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_compression(png::Compression::High);
+            enc.write_header()
+                .unwrap()
+                .write_image_data(&p.rgba)
+                .unwrap();
+        }
     }
 
     #[test]

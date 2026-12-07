@@ -1145,7 +1145,9 @@ pub fn cursor_preview(theme_dir: &Path) -> Option<CursorImage> {
     // Pixels are premultiplied little-endian ARGB.
     let full: Vec<u8> = data
         .get(pos + 36..pos + 36 + w * h * 4)?
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| {
             let a = u32::from(p[3]);
             let c = |v: u8| (u32::from(v) * 255).checked_div(a).unwrap_or(0).min(255) as u8;
@@ -1155,7 +1157,7 @@ pub fn cursor_preview(theme_dir: &Path) -> Option<CursorImage> {
     // A 48 px square with the hotspot (the pointer's tip) 4 px in from the
     // top-left corner, so the tips of all themes line up in the list.
     let mut rgba = vec![0; 48 * 48 * 4];
-    for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+    for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (x, y) = (
             (x_hot + i % 48).wrapping_sub(4),
             (y_hot + i / 48).wrapping_sub(4),

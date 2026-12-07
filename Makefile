@@ -37,7 +37,7 @@ install: $(BIN)
 	install -Dm755 $(BIN) $(DESTDIR)$(BINDIR)/$(APP)
 	sed 's|@BINDIR@|$(BINDIR)|g' $(APP).desktop | install -Dm644 /dev/stdin $(DESTDIR)$(APPDIR)/$(APP).desktop
 	install -Dm644 $(APP).svg $(DESTDIR)$(ICONDIR)/$(APP).svg
-	install -Dm644 -t $(DESTDIR)$(DATADIR)/cursors assets/cursors/Breeze.tar.xz assets/cursors/Breeze-COPYING assets/cursors/Breeze-COPYING-ICONS assets/cursors/README.md
+	install -Dm644 -t $(DESTDIR)$(DATADIR)/cursors assets/cursors/Breeze.tar.xz assets/cursors/Breeze-COPYING assets/cursors/Breeze-COPYING-ICONS assets/cursors/Bibata-LICENSE assets/cursors/README.md
 	install -Dm644 -t $(DESTDIR)$(DATADIR)/cursors/previews assets/cursors/previews/*.png
 	@if [ "$(SKIP_POLKIT)" != 1 ]; then \
 		sed 's|@BINDIR@|$(BINDIR)|g' $(APP).policy | install -Dm644 /dev/stdin $(DESTDIR)$(POLKITDIR)/$(POLICY); \

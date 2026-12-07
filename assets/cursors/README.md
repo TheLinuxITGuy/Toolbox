@@ -24,5 +24,6 @@ tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - Breeze | xz
 
 The arrow pointer (`left_ptr`, 48 px size) of each built-in theme, shown in the Cursor tab before the theme is
 installed. They come from the same files Toolbox installs, so they keep those themes' licenses: Breeze as above,
-and [Bibata](https://github.com/ful1e5/Bibata_Cursor) v2.0.7 by Abdulkaiz Khatri, GPL-3.0. To rebuild them, unpack
+and [Bibata](https://github.com/ful1e5/Bibata_Cursor) v2.0.7 by Abdulkaiz Khatri, GPL-3.0, see
+[`Bibata-LICENSE`](Bibata-LICENSE). To rebuild them, unpack
 the three themes into one folder and run `TOOLBOX_THEMES=/that/folder cargo test write_builtin_previews -- --ignored`.

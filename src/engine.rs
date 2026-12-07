@@ -1138,11 +1138,12 @@ pub fn cursor_preview(theme_dir: &Path) -> Option<CursorImage> {
         })
         .min_by_key(|&(size, _)| (size.abs_diff(48), u32::MAX - size))?;
     let (w, h) = (word(pos + 16)? as usize, word(pos + 20)? as usize);
+    let (x_hot, y_hot) = (word(pos + 24)? as usize, word(pos + 28)? as usize);
     if w == 0 || h == 0 || w > 256 || h > 256 {
         return None;
     }
     // Pixels are premultiplied little-endian ARGB.
-    let rgba = data
+    let full: Vec<u8> = data
         .get(pos + 36..pos + 36 + w * h * 4)?
         .chunks_exact(4)
         .flat_map(|p| {
@@ -1151,7 +1152,22 @@ pub fn cursor_preview(theme_dir: &Path) -> Option<CursorImage> {
             [c(p[2]), c(p[1]), c(p[0]), p[3]]
         })
         .collect();
-    Some(CursorImage { size: [w, h], rgba })
+    // A 48 px square with the hotspot (the pointer's tip) 4 px in from the
+    // top-left corner, so the tips of all themes line up in the list.
+    let mut rgba = vec![0; 48 * 48 * 4];
+    for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (
+            (x_hot + i % 48).wrapping_sub(4),
+            (y_hot + i / 48).wrapping_sub(4),
+        );
+        if x < w && y < h {
+            px.copy_from_slice(&full[(y * w + x) * 4..][..4]);
+        }
+    }
+    Some(CursorImage {
+        size: [48, 48],
+        rgba,
+    })
 }
 
 /// The preview shipped for a built-in theme that isn't installed yet.

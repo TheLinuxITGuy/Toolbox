@@ -121,5 +121,5 @@ Themes are installed to `~/.local/share/icons`. On Debian, Ubuntu and Linux Mint
 Running apps usually need a restart to pick up the new cursor. **COSMIC** reads the cursor theme only when the compositor starts (it has no live setting for it), so you have to log out and back in; the Cursor tab says so when the running session still shows the old theme.
 
 >[!NOTE]
-> - Some apps are better as Flatpaks on certain distros
+> - Only flatpaks can be installed with Silverblue
 > - Optional packages may not be in all default repositories

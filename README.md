@@ -46,6 +46,12 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$H
 sudo dnf install -y git rust cargo gcc make polkit curl xz
 ```
 
+**Silverblue**
+
+```bash
+sudo rpm-ostree install -y git rust cargo gcc make
+```
+
 ### 2. Quick Launch
 
 Run this in the same terminal. It downloads, builds, installs and opens Toolbox:

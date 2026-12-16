@@ -12,6 +12,7 @@ A fast Rust desktop app for installing or removing apps, changing your mouse cur
 > ![Static Badge](https://img.shields.io/badge/Arch-%230B0E13?style=for-the-badge&logo=arch%20linux&logoColor=%234285F4)
 > ![Static Badge](https://img.shields.io/badge/Debian-%230B0E13?style=for-the-badge&logo=debian&logoColor=%234285F4)
 > ![Static Badge](https://img.shields.io/badge/Fedora-%230B0E13?style=for-the-badge&logo=fedora&logoColor=%234285F4)
+> ![Static Badge](https://img.shields.io/badge/Silverblue-%230B0E13?style=for-the-badge&logo=fedora&logoColor=%234285F4)
 
 ## Features
 

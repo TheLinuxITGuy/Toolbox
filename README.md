@@ -24,7 +24,16 @@ A fast Rust desktop app for installing or removing apps, changing your mouse cur
 
 ## Install
 
-Open a terminal and paste with **Ctrl + Shift + V**. Your password stays hidden while you type it.
+Open a terminal, paste this with **Ctrl + Shift + V** and press Enter:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TheLinuxITGuy/Toolbox/main/install.sh | bash
+```
+
+It installs the build tools for your distro, downloads Toolbox into `~/Toolbox`, builds it and installs it. Your password stays hidden while you type it. The first build takes a few minutes. After that, open **TLIG Toolbox** from your app menu.
+
+<details>
+<summary>Manual install</summary>
 
 ### 1. Pick your distro
 
@@ -61,13 +70,15 @@ Run this in the same terminal. It downloads, builds, installs and opens Toolbox:
 cd ~ && git clone https://github.com/TheLinuxITGuy/Toolbox.git && cd Toolbox && make && sudo make install && setsid -f linux-toolbox
 ```
 
-The first build takes a few minutes. After that, open **TLIG Toolbox** from your app menu.
+</details>
 
 ## Use it
 
 Click **Install** or **Remove** on the apps you want, then **Apply / Run Queue** and enter your password once. On COSMIC, log out and back in to see a new cursor.
 
 ## Update or uninstall
+
+To update, run the install command again, or:
 
 ```bash
 cd ~/Toolbox && git pull && make && sudo make install
@@ -122,6 +133,5 @@ Themes are installed to `~/.local/share/icons`. On Debian, Ubuntu and Linux Mint
 Running apps usually need a restart to pick up the new cursor. **COSMIC** reads the cursor theme only when the compositor starts (it has no live setting for it), so you have to log out and back in; the Cursor tab says so when the running session still shows the old theme.
 
 >[!NOTE]
-> - Linux Mint 27 requires a reboot to show under the Administration menu
 > - Only flatpaks can be installed with Silverblue
 > - Optional packages may not be in all default repositories

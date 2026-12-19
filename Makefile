@@ -1,7 +1,8 @@
 # The Linux IT Guy Toolbox — build / install / uninstall
 #
 #   make                      build (as your normal user)
-#   sudo make install         system-wide into /usr/local (+ polkit policy)
+#   sudo make install         system-wide into /usr/local (+ polkit policy;
+#                             menu entry and icon in /usr/share, see XDGSHARE)
 #   sudo make uninstall       remove the system-wide install
 #   make install-user         per-user into ~/.local (no root, no polkit policy)
 #   make uninstall-user       remove the per-user install
@@ -14,10 +15,28 @@ POLKITDIR ?= /usr/share/polkit-1/actions
 POLICY    := io.github.linuxtoolbox.policy
 BIN       := target/release/$(APP)
 
+# Where the menu entry and icon go. Cinnamon and MATE (Linux Mint's menus)
+# only watch the app folders that existed when the session started, and a
+# fresh system has no /usr/local/share/applications, so an entry put there
+# shows up only after a reboot. A plain system-wide install therefore puts
+# the entry and icon in /usr/share, which always exists and is watched, so
+# Toolbox appears in the menu at once. Image-based systems such as
+# Silverblue, where /usr/share is read-only, keep them under /usr/local.
+# Packagers (DESTDIR) and other prefixes get $(PREFIX)/share as usual.
+ifeq ($(PREFIX):$(DESTDIR),/usr/local:)
+XDGSHARE ?= $(shell test -w /usr/share/applications && echo /usr/share || echo /usr/local/share)
+else
+XDGSHARE ?= $(PREFIX)/share
+endif
+
 BINDIR  = $(PREFIX)/bin
-APPDIR  = $(PREFIX)/share/applications
-ICONDIR = $(PREFIX)/share/icons/hicolor/scalable/apps
+APPDIR  = $(XDGSHARE)/applications
+ICONDIR = $(XDGSHARE)/icons/hicolor/scalable/apps
 DATADIR = $(PREFIX)/share/$(APP)
+# Older versions always put the entry and icon here; removed on install
+# so they can't shadow the new ones.
+OLD_APPDIR  = $(PREFIX)/share/applications
+OLD_ICONDIR = $(PREFIX)/share/icons/hicolor/scalable/apps
 
 .PHONY: all build test install uninstall install-user uninstall-user purge-user-data clean
 
@@ -34,6 +53,9 @@ $(BIN):
 	@echo "error: $(BIN) not found; run 'make' as your normal user first." >&2; exit 1
 
 install: $(BIN)
+	@if [ "$(APPDIR)" != "$(OLD_APPDIR)" ]; then \
+		rm -f $(DESTDIR)$(OLD_APPDIR)/$(APP).desktop $(DESTDIR)$(OLD_ICONDIR)/$(APP).svg; \
+	fi
 	install -Dm755 $(BIN) $(DESTDIR)$(BINDIR)/$(APP)
 	sed 's|@BINDIR@|$(BINDIR)|g' $(APP).desktop | install -Dm644 /dev/stdin $(DESTDIR)$(APPDIR)/$(APP).desktop
 	install -Dm644 $(APP).svg $(DESTDIR)$(ICONDIR)/$(APP).svg
@@ -44,15 +66,16 @@ install: $(BIN)
 		echo "installed polkit policy $(DESTDIR)$(POLKITDIR)/$(POLICY)"; \
 	fi
 	-@update-desktop-database -q $(DESTDIR)$(APPDIR) 2>/dev/null || true
-	-@gtk-update-icon-cache -qtf $(DESTDIR)$(PREFIX)/share/icons/hicolor 2>/dev/null || true
+	-@gtk-update-icon-cache -qtf $(DESTDIR)$(XDGSHARE)/icons/hicolor 2>/dev/null || true
 	@echo "The Linux IT Guy Toolbox installed. Launch it from your app menu."
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/$(APP) $(DESTDIR)$(APPDIR)/$(APP).desktop $(DESTDIR)$(ICONDIR)/$(APP).svg
+	rm -f $(DESTDIR)$(OLD_APPDIR)/$(APP).desktop $(DESTDIR)$(OLD_ICONDIR)/$(APP).svg
 	rm -rf $(DESTDIR)$(DATADIR)
 	@if [ "$(SKIP_POLKIT)" != 1 ]; then rm -f $(DESTDIR)$(POLKITDIR)/$(POLICY); fi
 	-@update-desktop-database -q $(DESTDIR)$(APPDIR) 2>/dev/null || true
-	-@gtk-update-icon-cache -qtf $(DESTDIR)$(PREFIX)/share/icons/hicolor 2>/dev/null || true
+	-@gtk-update-icon-cache -qtf $(DESTDIR)$(XDGSHARE)/icons/hicolor 2>/dev/null || true
 	@echo "Removed. Your app list (~/.config/linux-toolbox) and installed cursor themes were kept;"
 	@echo "run 'make purge-user-data' as your user to delete the app list and download cache."
 

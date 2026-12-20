@@ -135,3 +135,13 @@ Running apps usually need a restart to pick up the new cursor. **COSMIC** reads 
 >[!NOTE]
 > - Only flatpaks can be installed with Silverblue
 > - Optional packages may not be in all default repositories
+
+## Star History
+
+<a href="https://www.star-history.com/#TheLinuxITGuy/Toolbox&Date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=TheLinuxITGuy/Toolbox&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=TheLinuxITGuy/Toolbox&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=TheLinuxITGuy/Toolbox&type=Date" />
+ </picture>
+</a>

@@ -1,7 +1,7 @@
 # 🧰 The Linux IT Guy Toolbox
 
-![GitHub Release](https://img.shields.io/github/v/release/TheLinuxITGuy/Toolbox?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
-![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/TheLinuxITGuy/Toolbox/total?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
+![GitHub License](https://img.shields.io/github/license/TheLinuxITGuy/toolbox?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
+![GitHub last commit](https://img.shields.io/github/last-commit/TheLinuxITGuy/toolbox?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
 
 A fast Rust desktop app for installing or removing apps, changing your mouse cursor, and running Linux admin tasks with one click.
 

@@ -1,4 +1,4 @@
-# 🧰 The Linux IT Guy Toolbox
+# 🧰 TLIG Toolbox
 
 ![GitHub License](https://img.shields.io/github/license/TheLinuxITGuy/toolbox?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
 ![GitHub last commit](https://img.shields.io/github/last-commit/TheLinuxITGuy/toolbox?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)

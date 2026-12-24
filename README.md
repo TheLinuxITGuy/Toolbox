@@ -23,6 +23,18 @@ A fast Rust desktop app for installing or removing apps, changing your mouse cur
 - **Cursor themes.** Bibata Modern Classic, Bibata Modern Ice and KDE's Breeze are built in, and every cursor theme already on the system is listed too. Breeze ships with Toolbox, so it installs offline. You can queue a theme or apply it immediately.
 - **Color themes.** Pick from nine in the 🎨 Colors menu, and set how vivid they are. *Match system* follows your Omarchy theme and changes with it; on other desktops it is Dark. Your choice is saved in `~/.config/linux-toolbox/settings.conf`.
 
+## Omarchy themes
+
+On Omarchy, Toolbox matches your current theme and changes with it. Here it is in six of them:
+
+| Tokyo Night | Catppuccin |
+|:---:|:---:|
+| ![Toolbox in the Tokyo Night theme](Screenshot/omarchy/tokyo-night.png) | ![Toolbox in the Catppuccin theme](Screenshot/omarchy/catppuccin.png) |
+| **Gruvbox** | **Rose Pine** |
+| ![Toolbox in the Gruvbox theme](Screenshot/omarchy/gruvbox.png) | ![Toolbox in the Rose Pine theme](Screenshot/omarchy/rose-pine.png) |
+| **Retro 82** | **Jade Horse** |
+| ![Toolbox in the Retro 82 theme](Screenshot/omarchy/retro-82.png) | ![Toolbox in the Jade Horse theme](Screenshot/omarchy/jade-horse.png) |
+
 ## Install
 
 Open a terminal, paste this with **Ctrl + Shift + V** and press Enter:

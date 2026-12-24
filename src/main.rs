@@ -2,22 +2,23 @@
 //! `engine`; this file only draws state and turns clicks into queued tasks.
 
 mod engine;
+mod theme;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use eframe::egui::{self, Align, Color32, Layout, RichText, ScrollArea, TextWrapMode, Ui, vec2};
+use eframe::egui::{self, Align, Layout, RichText, ScrollArea, TextWrapMode, Ui, vec2};
 use engine::{
     Action, AppEntry, Catalog, CursorTheme, Event, Family, FlatpakScope, StepState, SystemScan,
     Task, Waker,
 };
+use theme::{Palette, SystemTheme, Tint};
 
 const APP_NAME: &str = "The Linux IT Guy Toolbox";
 const LOGO_PNG: &[u8] = include_bytes!("../logo.png");
 const LOG_CAP: usize = 5000;
-const GREEN: Color32 = Color32::from_rgb(0x3f, 0xa3, 0x4d);
 
 fn main() -> eframe::Result {
     if std::env::args().nth(1).as_deref() == Some(engine::HELPER_FLAG) {
@@ -75,6 +76,11 @@ struct Toolbox {
     cursor_choice: String,
     cursor_icons: HashMap<String, egui::TextureHandle>,
     logo: Option<egui::TextureHandle>,
+    settings: theme::Settings,
+    /// What the settings file holds, to notice changes.
+    saved: theme::Settings,
+    system: SystemTheme,
+    palette: Palette,
     cancel: Arc<AtomicBool>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
@@ -87,6 +93,11 @@ impl Toolbox {
             s.spacing.item_spacing = vec2(8.0, 6.0);
             s.spacing.button_padding = vec2(8.0, 4.0);
         });
+        let settings = theme::Settings::load();
+        let mut system = SystemTheme::default();
+        system.poll();
+        let palette = Palette::new(settings, system.palette);
+        palette.apply(ctx);
         let family = Family::detect();
         let (tx, rx) = mpsc::channel();
         let repaint = ctx.clone();
@@ -104,6 +115,10 @@ impl Toolbox {
             cursor_choice: engine::BUILTIN_CURSORS[0].name.to_owned(),
             cursor_icons: HashMap::new(),
             logo: load_logo(ctx),
+            settings,
+            saved: settings,
+            system,
+            palette,
             cancel: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
@@ -265,6 +280,57 @@ impl Toolbox {
         }
     }
 
+    // -- colors --------------------------------------------------------------
+
+    /// Applies and saves a changed color choice, and follows the Omarchy theme.
+    fn update_colors(&mut self, ctx: &egui::Context) {
+        if self.settings.tint == Tint::System {
+            self.system.poll();
+            // Nothing else redraws an idle window when the theme changes.
+            if self.system.palette.is_some() {
+                ctx.request_repaint_after(theme::POLL);
+            }
+        }
+        let palette = Palette::new(self.settings, self.system.palette);
+        if palette != self.palette {
+            self.palette = palette;
+            palette.apply(ctx);
+            ctx.request_repaint();
+        }
+        // Wait until the saturation slider is let go.
+        if self.settings != self.saved && !ctx.input(|i| i.pointer.any_down()) {
+            self.saved = self.settings;
+            if let Err(e) = self.settings.save() {
+                self.push_log(format!("⚠ {e}"));
+            }
+        }
+    }
+
+    fn colors_menu(&mut self, ui: &mut Ui) {
+        // Stays open so several themes can be tried in a row.
+        let config = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::containers::menu::MenuButton::new("🎨 Colors")
+            .config(config)
+            .ui(ui, |ui| {
+                for tint in Tint::ALL {
+                    let choice = ui.radio_value(&mut self.settings.tint, tint, tint.name());
+                    if tint == Tint::System {
+                        choice.on_hover_text(
+                            "Follows your Omarchy theme and changes with it. Dark on other desktops.",
+                        );
+                    }
+                }
+                ui.separator();
+                let label = ui.label("Saturation");
+                ui.add(egui::Slider::new(
+                    &mut self.settings.saturation,
+                    0..=theme::Settings::MAX_SATURATION,
+                ))
+                .labelled_by(label.id);
+            });
+    }
+
     // -- panels --------------------------------------------------------------
 
     fn top_bar(&mut self, ui: &mut Ui) {
@@ -290,6 +356,7 @@ impl Toolbox {
                 {
                     self.rescan();
                 }
+                self.colors_menu(ui);
                 egui::ComboBox::from_id_salt("scope")
                     .selected_text(match self.scope {
                         FlatpakScope::System => "Flatpak: system-wide",
@@ -390,14 +457,14 @@ impl Toolbox {
                         id: id.clone(),
                     };
                     let launch = || vec!["flatpak".into(), "run".into(), id.clone()];
-                    source_controls(
+                    action = source_controls(
                         ui,
+                        &self.palette,
                         "Flatpak",
                         installed,
                         queued,
                         make,
                         Some(launch),
-                        &mut action,
                     );
                 }
                 if let (false, Some(fam)) = (app.native.is_empty(), self.family) {
@@ -413,15 +480,16 @@ impl Toolbox {
                     };
                     let launch = || app.exec.split_whitespace().map(str::to_owned).collect();
                     let launch = (!app.exec.is_empty()).then_some(launch);
-                    source_controls(
+                    let clicked = source_controls(
                         ui,
+                        &self.palette,
                         fam.manager(),
                         installed,
                         queued,
                         make,
                         launch,
-                        &mut action,
                     );
+                    action = clicked.or(action.take());
                 }
             });
         });
@@ -480,7 +548,7 @@ impl Toolbox {
                             pick = Some(theme.name.clone());
                         }
                         if theme.installed {
-                            ui.colored_label(GREEN, "installed");
+                            ui.colored_label(self.palette.good, "installed");
                         } else if let Some(note) = theme.note {
                             ui.weak(note);
                         }
@@ -602,9 +670,9 @@ impl Toolbox {
                 let run = egui::Button::new(
                     RichText::new("▶ Apply / Run Queue")
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(self.palette.bg),
                 )
-                .fill(GREEN)
+                .fill(self.palette.good)
                 .min_size(vec2(ui.available_width(), 32.0));
                 run_now = ui.add_enabled(!self.queue.is_empty(), run).clicked();
             });
@@ -722,7 +790,7 @@ impl Toolbox {
                         let _ = match state {
                             StepState::Pending => ui.weak("•"),
                             StepState::Running => ui.spinner(),
-                            StepState::Done => ui.colored_label(GREEN, "✔"),
+                            StepState::Done => ui.colored_label(self.palette.good, "✔"),
                             StepState::Failed(_) => ui.colored_label(error, "✖"),
                             StepState::Skipped => ui.weak("⏭"),
                         };
@@ -795,16 +863,17 @@ fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 }
 
 /// Status badge + install/remove (+ launch) buttons for one source of an app,
-/// laid out right-to-left.
+/// laid out right-to-left. Returns what was clicked.
 fn source_controls(
     ui: &mut Ui,
+    palette: &Palette,
     source: &str,
     installed: Option<bool>,
     queued: Option<Action>,
     make: impl Fn(Action) -> Task,
     launch: Option<impl FnOnce() -> Vec<String>>,
-    out: &mut Option<Ui2>,
-) {
+) -> Option<Ui2> {
+    let mut out = None;
     let accent = ui.visuals().selection.bg_fill;
     if let Some(action) = queued {
         let text = if action == Action::Install {
@@ -813,34 +882,36 @@ fn source_controls(
             "✔ Remove queued"
         };
         if ui
-            .add(egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(accent))
+            .add(egui::Button::new(RichText::new(text).color(palette.text)).fill(accent))
             .on_hover_text("Click to unqueue")
             .clicked()
         {
-            *out = Some(Ui2::Toggle(make(action)));
+            out = Some(Ui2::Toggle(make(action)));
         }
     } else {
         if installed != Some(true) && ui.button("Install").clicked() {
-            *out = Some(Ui2::Toggle(make(Action::Install)));
+            out = Some(Ui2::Toggle(make(Action::Install)));
         }
         if installed != Some(false) && ui.button("Remove").clicked() {
-            *out = Some(Ui2::Toggle(make(Action::Remove)));
+            out = Some(Ui2::Toggle(make(Action::Remove)));
         }
     }
     if installed == Some(true) {
         if let Some(launch) = launch
             && ui.small_button("⏵").on_hover_text("Launch").clicked()
         {
-            *out = Some(Ui2::Launch(launch()));
+            out = Some(Ui2::Launch(launch()));
         }
-        ui.colored_label(GREEN, "installed");
+        ui.colored_label(palette.good, "installed");
     }
     ui.weak(source);
+    out
 }
 
 impl eframe::App for Toolbox {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.pump();
+        self.update_colors(ui.ctx());
         egui::Panel::top("top").show_inside(ui, |ui| {
             ui.add_space(4.0);
             self.top_bar(ui);

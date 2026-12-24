@@ -207,7 +207,7 @@ fn home() -> PathBuf {
     env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from)
 }
 
-fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
+pub fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
     env::var_os(var)
         .filter(|v| !v.is_empty())
         .map_or_else(|| home().join(fallback), PathBuf::from)

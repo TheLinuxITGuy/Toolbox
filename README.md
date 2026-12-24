@@ -21,6 +21,7 @@ A fast Rust desktop app for installing or removing apps, changing your mouse cur
 - **Installed-state detection** runs on a background thread at startup and after each run, using `pacman -Qq`, `dpkg-query` or `rpm -qa`, plus `flatpak list`. Each row shows only the actions that make sense, and installed apps get a ⏵ Launch button.
 - **User-editable app list** (`apps_config.csv`), with *Edit* and *Reload* buttons in the Apps tab.
 - **Cursor themes.** Bibata Modern Classic, Bibata Modern Ice and KDE's Breeze are built in, and every cursor theme already on the system is listed too. Breeze ships with Toolbox, so it installs offline. You can queue a theme or apply it immediately.
+- **Color themes.** Pick from nine in the 🎨 Colors menu, and set how vivid they are. *Match system* follows your Omarchy theme and changes with it; on other desktops it is Dark. Your choice is saved in `~/.config/linux-toolbox/settings.conf`.
 
 ## Install
 
@@ -88,7 +89,7 @@ cd ~/Toolbox && git pull && make && sudo make install
 cd ~/Toolbox && sudo make uninstall
 ```
 
-Uninstalling keeps your app list and cursor themes. `make purge-user-data` also deletes the app list, the download cache and the cursor login setting.
+Uninstalling keeps your app list, color theme and cursor themes. `make purge-user-data` also deletes the app list, the color theme, the download cache and the cursor login setting.
 
 <details>
 <summary>Troubleshooting and other install options</summary>

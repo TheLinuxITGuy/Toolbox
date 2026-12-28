@@ -391,7 +391,7 @@ impl App {
         );
         ScrollArea::vertical()
             .id_salt("replace_all")
-            .max_height((ui.available_height() - 190.0).max(80.0))
+            .max_height((ui.available_height() - 150.0).max(80.0))
             .show(ui, |ui| {
                 ui.add_enabled_ui(!self.busy, |ui| {
                     for (label, text) in [
@@ -401,7 +401,7 @@ impl App {
                         let label = ui.label(label);
                         ui.add(
                             egui::TextEdit::multiline(text)
-                                .desired_rows(7)
+                                .desired_rows(5)
                                 .desired_width(f32::INFINITY),
                         )
                         .labelled_by(label.id);

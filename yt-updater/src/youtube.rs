@@ -10,7 +10,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::plan::{Change, Kind, Rule};
+use crate::plan::{Change, Job, Kind};
 use crate::store::{config_dir, write_atomic};
 
 const API: &str = "https://www.googleapis.com/youtube/v3";
@@ -246,7 +246,7 @@ impl Client {
         &self,
         channel: &str,
         video: &Video,
-        rules: &[Rule],
+        job: &Job,
     ) -> Result<Vec<Change>, String> {
         let threads = self.all(
             "commentThreads",
@@ -261,21 +261,29 @@ impl Client {
             Err(e) if e.contains("commentsDisabled") => return Ok(Vec::new()),
             other => other?,
         };
-        Ok(threads
+        let mine: Vec<&Value> = threads
             .iter()
-            .filter_map(|t| {
-                let c = &t["snippet"]["topLevelComment"];
-                if c["snippet"]["authorChannelId"]["value"].as_str() != Some(channel) {
-                    return None;
-                }
-                Change::new(
+            .map(|t| &t["snippet"]["topLevelComment"])
+            .filter(|c| c["snippet"]["authorChannelId"]["value"].as_str() == Some(channel))
+            .collect();
+        // Replacing all of several comments would make them identical.
+        let unsure = mine.len() > 1 && matches!(job, Job::ReplaceAll { .. });
+        Ok(mine
+            .into_iter()
+            .filter_map(|c| {
+                let mut change = Change::new(
                     Kind::Comment,
                     c["id"].as_str()?,
                     &video.id,
                     &video.title,
                     c["snippet"]["textOriginal"].as_str()?,
-                    rules,
-                )
+                    job,
+                )?;
+                if unsure {
+                    change.selected = false;
+                    change.note = Some("You have several comments here. Tick the one to replace.");
+                }
+                Some(change)
             })
             .collect())
     }
@@ -499,11 +507,14 @@ mod tests {
         (client, rx)
     }
 
-    fn rules() -> Vec<Rule> {
-        vec![Rule {
-            find: "old".into(),
-            replace: "new".into(),
-        }]
+    fn rules() -> Job {
+        Job::FindReplace {
+            rules: vec![crate::plan::Rule {
+                find: "old".into(),
+                replace: "new".into(),
+            }],
+            comments: true,
+        }
     }
 
     #[test]
@@ -552,6 +563,27 @@ mod tests {
         let changes = client.comment_changes("ME", &video, &rules()).unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].id, "c1");
+    }
+
+    #[test]
+    fn replace_all_does_not_guess_between_several_comments() {
+        let comment = |id: &str| {
+            json!({"snippet": {"topLevelComment": {"id": id, "snippet": {
+                "authorChannelId": {"value": "ME"}, "textOriginal": id}}}})
+        };
+        let (client, _asked) = fake(vec![json!({"items": [comment("c1"), comment("c2")]})]);
+        let video = Video {
+            id: "v1".into(),
+            title: "T".into(),
+            description: String::new(),
+        };
+        let job = Job::ReplaceAll {
+            description: String::new(),
+            comment: "new".into(),
+        };
+        let changes = client.comment_changes("ME", &video, &job).unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(changes.iter().all(|c| !c.selected && c.note.is_some()));
     }
 
     #[test]

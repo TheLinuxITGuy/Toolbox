@@ -8,6 +8,58 @@ pub struct Rule {
     pub replace: String,
 }
 
+/// What to do to each text.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Job {
+    FindReplace {
+        rules: Vec<Rule>,
+        comments: bool,
+    },
+    /// The new text becomes the whole text. Empty leaves that kind alone.
+    ReplaceAll {
+        description: String,
+        comment: String,
+    },
+}
+
+impl Job {
+    pub fn comments(&self) -> bool {
+        match self {
+            Self::FindReplace { comments, .. } => *comments,
+            Self::ReplaceAll { comment, .. } => !comment.trim().is_empty(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::FindReplace { rules, .. } => rules.iter().all(|r| r.find.is_empty()),
+            Self::ReplaceAll { description, .. } => {
+                description.trim().is_empty() && !self.comments()
+            }
+        }
+    }
+
+    fn result(&self, kind: &Kind, before: &str) -> String {
+        match self {
+            Self::FindReplace { rules, .. } => apply_rules(before, rules),
+            Self::ReplaceAll {
+                description,
+                comment,
+            } => {
+                let new = match kind {
+                    Kind::Description => description,
+                    Kind::Comment => comment,
+                };
+                if new.trim().is_empty() {
+                    before.to_owned()
+                } else {
+                    new.clone()
+                }
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub enum Kind {
     Description,
@@ -25,19 +77,22 @@ pub struct Change {
     pub after: String,
     #[serde(skip)]
     pub selected: bool,
+    /// Why it starts unticked.
+    #[serde(skip)]
+    pub note: Option<&'static str>,
 }
 
 impl Change {
-    /// `None` when the rules leave the text alone.
+    /// `None` when the job leaves the text alone.
     pub fn new(
         kind: Kind,
         id: &str,
         video_id: &str,
         title: &str,
         before: &str,
-        rules: &[Rule],
+        job: &Job,
     ) -> Option<Self> {
-        let after = apply_rules(before, rules);
+        let after = job.result(&kind, before);
         (after != before).then(|| Self {
             kind,
             id: id.into(),
@@ -46,6 +101,7 @@ impl Change {
             before: before.into(),
             after,
             selected: true,
+            note: None,
         })
     }
 
@@ -104,6 +160,25 @@ pub fn changed_lines<'a>(before: &'a str, after: &'a str) -> (Vec<&'a str>, Vec<
 mod tests {
     use super::*;
 
+    fn job(find: &str, replace: &str) -> Job {
+        Job::FindReplace {
+            rules: rule(find, replace),
+            comments: true,
+        }
+    }
+
+    #[test]
+    fn replace_all_leaves_an_empty_kind_alone() {
+        let all = Job::ReplaceAll {
+            description: "whole new text".into(),
+            comment: "  ".into(),
+        };
+        let change = |kind| Change::new(kind, "i", "v", "t", "old", &all);
+        assert_eq!(change(Kind::Description).unwrap().after, "whole new text");
+        assert!(change(Kind::Comment).is_none());
+        assert!(!all.comments() && !all.is_empty());
+    }
+
     fn rule(find: &str, replace: &str) -> Vec<Rule> {
         vec![Rule {
             find: find.into(),
@@ -131,7 +206,7 @@ mod tests {
     #[test]
     fn rejects_what_youtube_would() {
         let change = |after: &str| {
-            Change::new(Kind::Description, "v", "v", "t", "x", &rule("x", after)).unwrap()
+            Change::new(Kind::Description, "v", "v", "t", "x", &job("x", after)).unwrap()
         };
         assert!(change("<b>").problem().is_some());
         assert!(change(&"y".repeat(5001)).problem().is_some());

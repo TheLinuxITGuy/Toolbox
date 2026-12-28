@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Align, Layout, RichText, ScrollArea, Ui, vec2};
-use plan::{Change, Kind, Rule};
+use plan::{Change, Job, Kind, Rule};
 use store::Saved;
 use theme::{Palette, SystemTheme, Tint};
 use youtube::Client;
@@ -63,9 +63,8 @@ struct App {
     has_secret: bool,
     changes: Vec<Change>,
     states: Vec<State>,
-    /// The rules used for the preview; editing them makes it out of date.
-    previewed: Vec<Rule>,
-    previewed_comments: bool,
+    /// The job used for the preview; editing it makes the preview out of date.
+    previewed: Option<Job>,
     scanned: Option<usize>,
     busy: bool,
     confirm: bool,
@@ -111,8 +110,7 @@ impl App {
             has_secret: youtube::has_secret(),
             changes: Vec::new(),
             states: Vec::new(),
-            previewed: Vec::new(),
-            previewed_comments: false,
+            previewed: None,
             scanned: None,
             busy: false,
             confirm: false,
@@ -159,13 +157,26 @@ impl App {
         });
     }
 
+    fn job(&self) -> Job {
+        if self.saved.replace_all {
+            Job::ReplaceAll {
+                description: self.saved.new_description.clone(),
+                comment: self.saved.new_comment.clone(),
+            }
+        } else {
+            Job::FindReplace {
+                rules: self.saved.rules.clone(),
+                comments: self.saved.comments,
+            }
+        }
+    }
+
     fn preview(&mut self, ctx: &egui::Context) {
         self.changes.clear();
         self.states.clear();
         self.scanned = None;
-        self.previewed = self.saved.rules.clone();
-        self.previewed_comments = self.saved.comments;
-        let (rules, comments) = (self.saved.rules.clone(), self.saved.comments);
+        let job = self.job();
+        self.previewed = Some(job.clone());
         let protected: HashSet<String> = self.saved.protected.iter().cloned().collect();
         self.spawn(ctx, move |client, send, cancel| {
             let log = |line: String| send(Event::Log(line));
@@ -183,10 +194,10 @@ impl App {
                     &video.id,
                     &video.title,
                     &video.description,
-                    &rules,
+                    &job,
                 ));
-                if comments {
-                    match client.comment_changes(&channel, video, &rules) {
+                if job.comments() {
+                    match client.comment_changes(&channel, video, &job) {
                         Ok(found) => changes.extend(found),
                         Err(e) if e.contains("quotaExceeded") => return Err(e),
                         Err(e) => log(format!("⚠ Comments on \"{}\": {e}", video.title)),
@@ -373,10 +384,33 @@ impl App {
         });
     }
 
-    fn rules_panel(&mut self, ui: &mut Ui) {
-        self.setup(ui);
-        ui.separator();
-        ui.strong("2. Find and replace");
+    fn replace_all_editor(&mut self, ui: &mut Ui) {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Overwrites the entire text on every video. Empty boxes are left alone.",
+        );
+        ScrollArea::vertical()
+            .id_salt("replace_all")
+            .max_height((ui.available_height() - 190.0).max(80.0))
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    for (label, text) in [
+                        ("New description", &mut self.saved.new_description),
+                        ("New comment (yours)", &mut self.saved.new_comment),
+                    ] {
+                        let label = ui.label(label);
+                        ui.add(
+                            egui::TextEdit::multiline(text)
+                                .desired_rows(7)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .labelled_by(label.id);
+                    }
+                });
+            });
+    }
+
+    fn rules_editor(&mut self, ui: &mut Ui) {
         let mut remove = None;
         let count = self.saved.rules.len();
         ScrollArea::vertical()
@@ -414,11 +448,28 @@ impl App {
             !self.busy,
             egui::Checkbox::new(&mut self.saved.comments, "Also update my own comments"),
         );
+    }
+
+    fn rules_panel(&mut self, ui: &mut Ui) {
+        self.setup(ui);
+        ui.separator();
+        ui.strong("2. What to change");
+        ui.add_enabled_ui(!self.busy, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.saved.replace_all, false, "Find and replace");
+                ui.selectable_value(&mut self.saved.replace_all, true, "Replace all");
+            });
+        });
+        if self.saved.replace_all {
+            self.replace_all_editor(ui);
+        } else {
+            self.rules_editor(ui);
+        }
         ui.weak("YouTube's API can't pin comments. Editing works; pinning stays in YouTube.");
         ui.separator();
         ui.strong("3. Preview, then apply");
-        let has_rule = self.saved.rules.iter().any(|r| !r.find.is_empty());
-        let can = self.has_secret && has_rule && !self.busy && self.can_save;
+        let job = self.job();
+        let can = self.has_secret && !job.is_empty() && !self.busy && self.can_save;
         if ui
             .add_enabled(can, egui::Button::new("🔍 Preview changes"))
             .clicked()
@@ -426,10 +477,12 @@ impl App {
             self.preview(ui.ctx());
         }
         let ready = self.ready().len();
-        let stale =
-            self.previewed != self.saved.rules || self.previewed_comments != self.saved.comments;
+        let stale = self.previewed != Some(self.job());
         if stale && !self.changes.is_empty() {
-            ui.colored_label(ui.visuals().warn_fg_color, "Rules changed. Preview again.");
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Settings changed. Preview again.",
+            );
         }
         let button = egui::Button::new(
             RichText::new(format!("▶ Apply {ready} change(s)"))
@@ -462,7 +515,10 @@ impl App {
                         .add_enabled(!self.busy, egui::Button::new(label))
                         .clicked()
                     {
-                        self.changes.iter_mut().for_each(|c| c.selected = on);
+                        // Ones with a note must be ticked by hand.
+                        for c in &mut self.changes {
+                            c.selected = on && c.note.is_none();
+                        }
                     }
                 }
             }
@@ -524,7 +580,7 @@ impl App {
                             }
                         });
                     });
-                    if let Some(why) = problem {
+                    if let Some(why) = problem.or(change.note) {
                         ui.colored_label(ui.visuals().warn_fg_color, why);
                     }
                     if let State::Failed(why) = &self.states[i] {
@@ -560,6 +616,12 @@ impl App {
                 "Uses about {} quota units. The daily limit is usually 10,000.",
                 ready * WRITE_COST
             ));
+            if matches!(self.previewed, Some(Job::ReplaceAll { .. })) {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Replace all: each ticked text is overwritten completely.",
+                );
+            }
             ui.label("The old text is saved to a backup file first.");
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() {

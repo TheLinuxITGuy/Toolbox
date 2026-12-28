@@ -40,6 +40,9 @@ pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 pub struct Saved {
     pub rules: Vec<Rule>,
     pub comments: bool,
+    pub replace_all: bool,
+    pub new_description: String,
+    pub new_comment: String,
     /// Video IDs that are never changed.
     pub protected: Vec<String>,
 }

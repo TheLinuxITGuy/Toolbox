@@ -26,7 +26,8 @@ cargo run --release
 ## Use
 
 1. Drop the secret JSON onto the window and choose **Add**.
-2. Enter what to find and what to replace it with.
+2. Choose **Find and replace** and enter your rules, or **Replace all** and type
+   the whole new description, comment, or both. Empty boxes are left alone.
 3. **Preview changes**, untick or **Protect** anything to leave alone, then **Apply**.
 
 The first preview opens your browser to sign in.

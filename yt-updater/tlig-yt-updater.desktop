@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TLIG YouTube Updater
+Comment=Bulk find and replace for video descriptions and your own comments
+Exec=@BINDIR@/tlig-yt-updater
+Icon=tlig-yt-updater
+Terminal=false
+Categories=AudioVideo;Network;
+StartupWMClass=tlig-yt-updater

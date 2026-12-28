@@ -1,0 +1,6 @@
+/target/
+# Never commit Google credentials or your own data.
+client_secret*.json
+token.json
+rules.json
+backup-*.json

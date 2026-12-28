@@ -14,7 +14,7 @@ use crate::links::{self, Health, Link};
 use crate::plan::{self, Change, Job, Kind, Video};
 use crate::store::{self, Backup, Saved};
 use crate::theme::{self, Palette, SystemTheme, Tint};
-use crate::youtube::{self, Client};
+use crate::youtube::{self, Client, Failure};
 
 const LOGO_PNG: &[u8] = include_bytes!("../../logo.png");
 /// Quota units one write costs; a new Google project usually gets 10,000 a day.
@@ -37,6 +37,9 @@ enum Event {
     /// Index of a change; the ID is set for a newly posted comment.
     Written(usize, Result<Option<String>, String>),
     Links(Vec<Link>),
+    /// Done so far, and the total.
+    Progress(usize, usize),
+    Secret(String),
     Done,
 }
 
@@ -89,6 +92,7 @@ pub struct App {
     has_secret: bool,
 
     busy: Option<&'static str>,
+    progress: Option<(usize, usize)>,
     confirm: bool,
     cancel: Arc<AtomicBool>,
     log: VecDeque<String>,
@@ -167,6 +171,7 @@ impl App {
             secret_path: String::new(),
             has_secret,
             busy: None,
+            progress: None,
             confirm: false,
             cancel: Arc::default(),
             log,
@@ -205,6 +210,7 @@ impl App {
         work: impl FnOnce(&dyn Fn(Event), &AtomicBool) -> Result<(), String> + Send + 'static,
     ) {
         self.busy = Some(label);
+        self.progress = None;
         self.cancel = Arc::default();
         let (tx, ctx, cancel) = (self.tx.clone(), ctx.clone(), self.cancel.clone());
         std::thread::spawn(move || {
@@ -275,7 +281,8 @@ impl App {
                 // Read the text again, so the preview shows what is there now.
                 let videos = client.details(&ids.iter().map(String::as_str).collect::<Vec<_>>())?;
                 let mut changes = Vec::new();
-                for video in &videos {
+                for (n, video) in videos.iter().enumerate() {
+                    send(Event::Progress(n, videos.len()));
                     if cancel.load(Ordering::Relaxed) {
                         return Err("Preview stopped".into());
                     }
@@ -290,7 +297,7 @@ impl App {
                     if job.comments() {
                         match client.comment_changes(&channel, video, &job) {
                             Ok(found) => changes.extend(found),
-                            Err(e) if e.contains("quotaExceeded") => return Err(e),
+                            Err(e) if youtube::failure(&e) == Failure::Stop => return Err(e),
                             Err(e) => log(format!("⚠ Comments on \"{}\": {e}", video.title)),
                         }
                     }
@@ -320,7 +327,8 @@ impl App {
         matches!(&self.source, Source::Preview(job) if *job != self.saved.job())
     }
 
-    fn apply(&mut self, ctx: &egui::Context) {
+    /// Saves the queue and the backup before anything is written.
+    fn begin_run(&mut self) -> Result<Vec<(usize, Change)>, String> {
         let todo = self.ready();
         let work: Vec<(usize, Change)> =
             todo.iter().map(|&i| (i, self.changes[i].clone())).collect();
@@ -331,11 +339,8 @@ impl App {
             queue.push(change.clone());
         }
         let backup = store::new_backup();
-        let safe = store::write_json(&backup.path, &work.iter().map(|w| &w.1).collect::<Vec<_>>())
-            .and_then(|()| store::save_queue(&queue));
-        if let Err(e) = safe {
-            return self.push_log(format!("⚠ Nothing changed: {e}"));
-        }
+        store::write_json(&backup.path, &work.iter().map(|w| &w.1).collect::<Vec<_>>())?;
+        store::save_queue(&queue)?;
         self.queue = queue;
         self.run = Some(Run {
             backup,
@@ -343,18 +348,32 @@ impl App {
             written: Vec::new(),
             handled: HashSet::new(),
         });
+        Ok(work)
+    }
+
+    fn apply(&mut self, ctx: &egui::Context) {
+        let work = match self.begin_run() {
+            Ok(work) => work,
+            Err(e) => return self.push_log(format!("⚠ Nothing changed: {e}")),
+        };
         self.signed_in(ctx, "Writing to YouTube…", move |client, send, cancel| {
             let channel = client.channel()?.0;
-            for (i, change) in work {
+            let total = work.len();
+            for (n, (i, change)) in work.into_iter().enumerate() {
+                send(Event::Progress(n, total));
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Stopped. The rest is queued under History.".into());
                 }
                 let result = client.write(&channel, &change);
-                let quota = result.as_ref().is_err_and(|e| e.contains("quotaExceeded"));
-                if quota {
-                    return Err("Daily quota used up. The rest is queued under History. \
-                         It resets at midnight Pacific time."
-                        .into());
+                if let Err(e) = &result
+                    && youtube::failure(e) == Failure::Stop
+                {
+                    let why = if e.contains("quotaExceeded") {
+                        "Daily quota used up. It resets at midnight Pacific time."
+                    } else {
+                        e
+                    };
+                    return Err(format!("{why} The rest is queued under History."));
                 }
                 send(Event::Written(i, result));
             }
@@ -366,9 +385,11 @@ impl App {
     fn written(&mut self, i: usize, result: Result<Option<String>, String>) {
         let title = self.changes[i].title.clone();
         let change = &self.changes[i];
-        // Done or refused, it leaves the queue. Only unattempted ones stay.
-        self.queue
-            .retain(|q| (&q.id, q.kind) != (&change.id, change.kind));
+        // Done or refused, it leaves the queue. Ones worth retrying stay.
+        if !matches!(&result, Err(e) if youtube::failure(e) != Failure::Refused) {
+            self.queue
+                .retain(|q| (&q.id, q.kind) != (&change.id, change.kind));
+        }
         if let Some(run) = &mut self.run {
             run.handled.insert(i);
         }
@@ -454,7 +475,8 @@ impl App {
 
     fn check_links(&mut self, ctx: &egui::Context) {
         let mut found: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        for video in self.videos.iter().filter(|v| self.picked.contains(&v.id)) {
+        let targets = self.targets();
+        for video in self.videos.iter().filter(|v| targets.contains(&v.id)) {
             for url in plan::links(&video.description) {
                 let videos = found.entry(url).or_default();
                 if !videos.iter().any(|v| v.0 == video.id) {
@@ -488,14 +510,58 @@ impl App {
         });
     }
 
+    /// Opens the system's file picker without freezing the window.
+    fn choose_secret(&self, ctx: &egui::Context) {
+        let dialog = rfd::FileDialog::new()
+            .set_title("Choose your Google secret")
+            .add_filter("JSON", &["json"]);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let pick = move || {
+            if let Some(path) = dialog.pick_file() {
+                let _ = tx.send(Event::Secret(path.to_string_lossy().into_owned()));
+                ctx.request_repaint();
+            }
+        };
+        // macOS only allows dialogs on the main thread.
+        if cfg!(target_os = "macos") {
+            pick();
+        } else {
+            std::thread::spawn(pick);
+        }
+    }
+
+    fn add_secret(&mut self, path: &str) {
+        if self.busy.is_some() {
+            return self.push_log("⚠ Wait for the current task, then add the secret.".into());
+        }
+        match youtube::import_secret(path.trim()) {
+            Ok(()) => {
+                self.has_secret = true;
+                self.secret_path.clear();
+                self.sign_out();
+                self.push_log("Secret added.".into());
+                self.page = Page::Videos;
+            }
+            Err(e) => self.push_log(format!("⚠ {e}")),
+        }
+    }
+
+    fn sign_out(&mut self) {
+        youtube::sign_out();
+        self.videos.clear();
+        self.picked.clear();
+        self.links.clear();
+        self.set_changes(Vec::new(), Source::Undo);
+    }
+
     fn pump(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Log(line) => self.push_log(line),
-                Event::Videos(videos) => {
-                    self.picked = videos.iter().map(|v| v.id.clone()).collect();
-                    self.videos = videos;
-                }
+                // Nothing starts ticked, and reloading keeps what was.
+                Event::Videos(videos) => self.videos = videos,
+                Event::Progress(n, total) => self.progress = Some((n, total)),
+                Event::Secret(path) => self.add_secret(&path),
                 Event::Preview(changes) => {
                     let source = self.source.clone();
                     self.set_changes(changes, source);
@@ -560,4 +626,56 @@ fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let size = [info.width as usize, info.height as usize];
     let image = egui::ColorImage::from_rgba_unmultiplied(size, &buf[..info.buffer_size()]);
     Some(ctx.load_texture("logo", image, egui::TextureOptions::LINEAR))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_that_is_cut_off_can_be_resumed_and_undone() {
+        let mut app = App::new(&egui::Context::default());
+        let change = |id: &str, kind| {
+            let video = Video {
+                id: id.into(),
+                ..Video::default()
+            };
+            let before = if kind == Kind::NewComment { "" } else { "old" };
+            Change::new(kind, id, &video, before, "new".into()).unwrap()
+        };
+        let all = vec![
+            change("a", Kind::Description),
+            change("b", Kind::NewComment),
+            change("c", Kind::Description),
+            change("d", Kind::Description),
+            change("e", Kind::Description),
+        ];
+        app.set_changes(all, Source::Undo);
+        app.saved.protected.push("e".into());
+        assert_eq!(app.begin_run().unwrap().len(), 4, "protected is left out");
+        assert_eq!(store::load_queue().unwrap().len(), 4);
+
+        app.written(0, Ok(None));
+        app.written(1, Ok(Some("comment1".into())));
+        app.written(2, Err("HTTP 500 backendError: ".into()));
+        // The run stops here, before "d".
+        app.finish_run();
+        let waiting: Vec<_> = store::load_queue()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(waiting, ["c", "d"], "a hiccup and the unattempted one");
+
+        assert_eq!(app.backups[0].count, 2, "only what was written");
+        let path = app.backups[0].path.clone();
+        app.restore(&path);
+        assert_eq!(app.changes[0].after, "old");
+        assert_eq!(app.changes[1].kind, Kind::DeleteComment);
+        assert_eq!(app.changes[1].id, "comment1");
+
+        app.resume_queue();
+        assert_eq!(app.ready().len(), 2);
+        let _ = std::fs::remove_dir_all(store::config_dir());
+    }
 }

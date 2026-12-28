@@ -27,7 +27,8 @@ fn judge(status: u16) -> Health {
     }
 }
 
-fn check(agent: &ureq::Agent, url: &str) -> (Health, String) {
+/// `None` for the health means the site could not be found at all.
+fn check(agent: &ureq::Agent, url: &str) -> (Option<Health>, String) {
     // Some servers reject HEAD, so anything but success is tried again with GET.
     let head = agent.head(url).call();
     let response = match head {
@@ -35,9 +36,12 @@ fn check(agent: &ureq::Agent, url: &str) -> (Health, String) {
         _ => agent.get(url).call(),
     };
     match response {
-        Ok(r) => (judge(r.status().as_u16()), format!("HTTP {}", r.status())),
-        Err(ureq::Error::HostNotFound) => (Health::Broken, "Site not found".into()),
-        Err(e) => (Health::Unsure, e.to_string()),
+        Ok(r) => (
+            Some(judge(r.status().as_u16())),
+            format!("HTTP {}", r.status()),
+        ),
+        Err(ureq::Error::HostNotFound) => (None, "Site not found".into()),
+        Err(e) => (Some(Health::Unsure), e.to_string()),
     }
 }
 
@@ -66,9 +70,16 @@ pub fn check_all(mut links: Vec<Link>, cancel: &AtomicBool) -> Vec<Link> {
         }
     });
     let results = results.into_inner().unwrap_or_default();
+    // When nothing answered, the problem is this computer's connection.
+    let online = results.iter().any(|(_, (_, d))| d.starts_with("HTTP"));
+    let missing = if online {
+        Health::Broken
+    } else {
+        Health::Unsure
+    };
     let mut checked = vec![false; links.len()];
     for (i, (health, detail)) in results {
-        links[i].health = health;
+        links[i].health = health.unwrap_or(missing);
         links[i].detail = detail;
         checked[i] = true;
     }

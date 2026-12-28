@@ -13,7 +13,7 @@ The screenshots use sample data.
 ### Pick your videos
 * Loads every upload on your channel.
 * Search by title and filter by date range.
-* Tick exactly the videos you want to change.
+* Tick exactly the videos you want to change. Nothing starts ticked.
 * **Protect** a video so that neither it nor its comments are changed.
 
 ### Four ways to edit
@@ -32,16 +32,21 @@ The screenshots use sample data.
 
 ### Stay safe
 * **Review** shows the old and new lines before anything is written.
-* Text edited since the preview is left alone.
+* Text edited since the preview is left alone, and an empty result never blanks a description.
 * The old text is backed up, and **History** undoes a whole run.
 * Videos with several of your comments start unticked in Replace all and Add modes.
 
 ![The Review page](screenshots/review.png)
 
 ### Upkeep
-* **Link check** finds dead links in your descriptions.
-* **Queue** keeps unfinished changes when the daily quota runs out, so you can resume later.
+* **Link check** finds dead links in your descriptions and starts a rule to replace them.
+* **Queue** keeps unfinished changes when the daily quota runs out or your connection drops,
+  so you can resume later.
 * **Color themes**, including following your Omarchy theme.
+
+![The Link check page](screenshots/links.png)
+
+![The History page](screenshots/history.png)
 
 ## Google setup (once)
 
@@ -59,13 +64,13 @@ On Linux, install it into `~/.local`:
 make install
 ```
 
-Or run it directly (also the way to try it on macOS, which is untested):
+Or run it directly, which also works on macOS:
 
 ```bash
 cargo run --release
 ```
 
-Then open **Settings**, drop the secret JSON onto the window and choose **Add**.
+Then open **Settings**, choose **Choose file…** and pick the secret JSON.
 The first time you load your videos, your browser opens to sign in.
 
 ## Good to know

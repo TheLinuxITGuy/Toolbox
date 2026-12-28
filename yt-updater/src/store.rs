@@ -19,6 +19,10 @@ pub fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
+    // Tests must never touch your real settings.
+    if cfg!(test) {
+        return env::temp_dir().join(format!("{APP_ID}-test-{}", std::process::id()));
+    }
     xdg_dir("XDG_CONFIG_HOME", ".config").join(APP_ID)
 }
 
@@ -131,8 +135,13 @@ impl Saved {
 }
 
 /// Changes still waiting, for example after the daily quota ran out.
+/// A damaged file is set aside, so saving a new queue doesn't destroy it.
 pub fn load_queue() -> Result<Vec<Change>, String> {
-    read_json(&config_dir().join("queue.json"))
+    let path = config_dir().join("queue.json");
+    read_json(&path).map_err(|e| {
+        let _ = fs::rename(&path, path.with_extension("damaged"));
+        format!("{e}. It was renamed to queue.damaged.")
+    })
 }
 
 pub fn save_queue(queue: &[Change]) -> Result<(), String> {
@@ -150,6 +159,7 @@ pub fn save_queue(queue: &[Change]) -> Result<(), String> {
 pub struct Backup {
     pub path: PathBuf,
     pub time: u64,
+    pub count: usize,
 }
 
 pub fn new_backup() -> Backup {
@@ -159,6 +169,7 @@ pub fn new_backup() -> Backup {
     Backup {
         path: config_dir().join(format!("backup-{time}.json")),
         time,
+        count: 0,
     }
 }
 
@@ -181,7 +192,8 @@ pub fn backups() -> Vec<Backup> {
             } else {
                 time
             };
-            Some(Backup { path, time })
+            let count = load_backup(&path).map_or(0, |list| list.len());
+            Some(Backup { path, time, count })
         })
         .collect();
     found.sort_by_key(|b| std::cmp::Reverse(b.time));

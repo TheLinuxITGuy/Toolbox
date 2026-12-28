@@ -1,14 +1,13 @@
 //! The sidebar and the six pages.
 
-use eframe::egui::{self, Align, Button, Layout, Margin, RichText, ScrollArea, TextEdit, Ui, vec2};
+use eframe::egui::{self, Align, Button, Layout, Margin, RichText, ScrollArea, Ui, vec2};
 
-use super::widgets::{card, pill, primary, text_box, title};
+use super::widgets::{card, count, line_box, pill, primary, text_box, title};
 use super::{App, Page, Source, State, WRITE_COST};
 use crate::links::Health;
 use crate::plan::{self, Kind, Mode, Rule};
 use crate::store::{self, Template};
 use crate::theme::{Settings, Tint};
-use crate::youtube;
 
 /// Longest diff shown per side before it is folded.
 const DIFF_LINES: usize = 6;
@@ -64,21 +63,20 @@ impl App {
             (Page::History, "History", self.queue.len()),
             (Page::Settings, "Settings", 0),
         ];
-        for (page, name, count) in items {
+        for (page, name, n) in items {
             if page == Page::Links {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(8.0);
             }
-            let text = if count > 0 {
-                format!("{name}   ({count})")
+            let text = if n > 0 {
+                format!("{name}   ({n})")
             } else {
                 name.to_owned()
             };
             let button = Button::selectable(self.page == page, text)
                 .corner_radius(8)
-                .min_size(vec2(ui.available_width(), 38.0))
-                .right_text("");
+                .min_size(vec2(ui.available_width(), 38.0));
             if ui.add(button).clicked() {
                 self.page = page;
             }
@@ -90,7 +88,10 @@ impl App {
         ui.horizontal(|ui| {
             if let Some(what) = self.busy {
                 ui.spinner();
-                ui.label(what);
+                ui.label(match self.progress {
+                    Some((n, total)) => format!("{what} {n} of {total}"),
+                    None => what.to_owned(),
+                });
                 if ui.button("Stop").clicked() {
                     self.cancel
                         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -128,12 +129,12 @@ impl App {
         title(ui, &p, "Videos", "Tick the videos you want to change.");
         ui.horizontal(|ui| {
             let can = self.blocked().is_none();
-            let label = if self.videos.is_empty() {
-                "Load my videos"
+            let load = if self.videos.is_empty() {
+                primary(ui, &p, can, "Load my videos")
             } else {
-                "Reload"
+                ui.add_enabled(can, Button::new("Reload")).clicked()
             };
-            if primary(ui, &p, can, label) {
+            if load {
                 self.load_videos(ui.ctx());
             }
             if let Some(why) = self.blocked() {
@@ -144,19 +145,11 @@ impl App {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut self.search)
-                    .hint_text("Search titles")
-                    .desired_width(240.0),
-            );
+            ui.add(line_box(&mut self.search, "Search titles", 240.0));
             for (label, text) in [("From", &mut self.from), ("To", &mut self.to)] {
                 let label = ui.label(label);
-                ui.add(
-                    TextEdit::singleline(text)
-                        .hint_text("YYYY-MM-DD")
-                        .desired_width(110.0),
-                )
-                .labelled_by(label.id);
+                ui.add(line_box(text, "YYYY-MM-DD", 125.0))
+                    .labelled_by(label.id);
             }
         });
         let needle = self.search.trim().to_lowercase();
@@ -218,6 +211,7 @@ impl App {
                         }
                         ui.label(RichText::new(&video.date).monospace().color(p.dim));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(14.0); // clear of the scroll bar
                             let label = if protected { "Unprotect" } else { "Protect" };
                             if ui
                                 .small_button(label)
@@ -268,12 +262,13 @@ impl App {
         ui.add_space(4.0);
         egui::Panel::bottom("edit_footer")
             .show_separator_line(false)
+            .frame(egui::Frame::NONE)
             .show_inside(ui, |ui| {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let count = self.targets().len();
+                    let ticked = self.targets().len();
                     let why = self.blocked().or_else(|| {
-                        if count == 0 {
+                        if ticked == 0 {
                             Some("Tick some videos first.")
                         } else if self.saved.job().is_empty() {
                             Some("Type something to change.")
@@ -281,7 +276,7 @@ impl App {
                             None
                         }
                     });
-                    let label = format!("Preview {count} video(s)  ➡");
+                    let label = format!("Preview {}  ➡", count(ticked, "video"));
                     if primary(ui, &p, why.is_none(), &label) {
                         self.preview(ui.ctx());
                     }
@@ -300,14 +295,14 @@ impl App {
     fn rules_editor(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let mut remove = None;
-        let count = self.saved.rules.len();
+        let several = self.saved.rules.len() > 1;
         for (i, rule) in self.saved.rules.iter_mut().enumerate() {
             card(ui, &p, |ui| {
                 ui.columns(2, |columns| {
                     text_box(&mut columns[0], "Find", &mut rule.find, 3);
                     text_box(&mut columns[1], "Replace with", &mut rule.replace, 3);
                 });
-                if count > 1 && ui.small_button("Remove rule").clicked() {
+                if several && ui.small_button("Remove rule").clicked() {
                     remove = Some(i);
                 }
             });
@@ -403,11 +398,7 @@ impl App {
             if let Some(i) = delete {
                 self.saved.templates.remove(i);
             }
-            ui.add(
-                TextEdit::singleline(&mut self.template_name)
-                    .hint_text("Template name")
-                    .desired_width(160.0),
-            );
+            ui.add(line_box(&mut self.template_name, "Template name", 160.0));
             let name = self.template_name.trim().to_owned();
             if ui
                 .add_enabled(!name.is_empty(), Button::new("Save"))
@@ -453,7 +444,7 @@ impl App {
         ui.horizontal(|ui| {
             let ready = self.ready().len();
             let can = ready > 0 && !stale && self.blocked().is_none();
-            if primary(ui, &p, can, &format!("Apply {ready} change(s)")) {
+            if primary(ui, &p, can, &format!("Apply {}", count(ready, "change"))) {
                 self.confirm = true;
             }
             for (label, on) in [("Select all", true), ("Select none", false)] {
@@ -469,8 +460,11 @@ impl App {
             }
             let done = self.states.iter().filter(|s| **s == State::Done).count();
             ui.label(
-                RichText::new(format!("{} change(s) · {done} done", self.changes.len()))
-                    .color(p.dim),
+                RichText::new(format!(
+                    "{} · {done} done",
+                    count(self.changes.len(), "change")
+                ))
+                .color(p.dim),
             );
         });
         if stale {
@@ -545,7 +539,7 @@ impl App {
         }
         let p = self.palette;
         let ready = self.ready();
-        let count = ready.len();
+        let writes = ready.len();
         let deletes = ready
             .iter()
             .filter(|&&i| self.changes[i].kind == Kind::DeleteComment)
@@ -553,14 +547,17 @@ impl App {
         let mut choice = None;
         let modal = egui::Modal::new("confirm".into()).show(ctx, |ui| {
             ui.set_max_width(420.0);
-            ui.heading(format!("Write {count} change(s) to YouTube?"));
+            ui.heading(format!("Write {} to YouTube?", count(writes, "change")));
             ui.label(format!(
                 "About {} quota units. The daily limit is usually 10,000; \
                  whatever doesn't fit stays queued under History.",
-                count * WRITE_COST
+                writes * WRITE_COST
             ));
             if deletes > 0 {
-                ui.colored_label(p.bad, format!("This deletes {deletes} comment(s)."));
+                ui.colored_label(
+                    p.bad,
+                    format!("This deletes {}.", count(deletes, "comment")),
+                );
             }
             if matches!(&self.source, Source::Preview(j) if j.mode == Mode::ReplaceAll) {
                 ui.colored_label(
@@ -628,7 +625,7 @@ impl App {
                                 fix = Some(link.url.clone());
                             }
                         });
-                        ui.collapsing(format!("In {} video(s)", link.videos.len()), |ui| {
+                        ui.collapsing(format!("In {}", count(link.videos.len(), "video")), |ui| {
                             for (id, video) in &link.videos {
                                 ui.hyperlink_to(video, format!("https://youtu.be/{id}"));
                             }
@@ -639,10 +636,17 @@ impl App {
         });
         if let Some(url) = fix {
             self.saved.mode = Mode::FindReplace;
-            self.saved.rules = vec![Rule {
-                find: url,
-                replace: String::new(),
-            }];
+            // Added to your own rules rather than replacing them.
+            self.saved.rules.retain(|r| *r != Rule::default());
+            if !self.saved.rules.iter().any(|r| r.find == url) {
+                self.saved.rules.insert(
+                    0,
+                    Rule {
+                        find: url,
+                        replace: String::new(),
+                    },
+                );
+            }
             self.page = Page::Edit;
         }
     }
@@ -662,7 +666,7 @@ impl App {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if !self.queue.is_empty() {
                 card(ui, &p, |ui| {
-                    ui.strong(format!("{} change(s) waiting", self.queue.len()));
+                    ui.strong(format!("{} waiting", count(self.queue.len(), "change")));
                     ui.horizontal(|ui| {
                         resume = ui
                             .add_enabled(idle, Button::new("Review and resume"))
@@ -677,7 +681,8 @@ impl App {
             for backup in &self.backups {
                 card(ui, &p, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(store::date_time(backup.time));
+                        ui.strong(store::date_time(backup.time));
+                        ui.label(RichText::new(count(backup.count, "change")).color(p.dim));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.add_enabled(idle, Button::new("Undo this run")).clicked() {
                                 restore = Some(backup.path.clone());
@@ -711,7 +716,7 @@ impl App {
                     pill(ui, "added", p.good);
                 }
             });
-            ui.label("Drop your client_secret JSON onto this window, or type its path.");
+            ui.label("The client_secret JSON you downloaded from Google Cloud.");
             let dropped = ui.ctx().input(|i| {
                 i.raw
                     .dropped_files
@@ -719,30 +724,24 @@ impl App {
                     .and_then(|f| f.path.as_ref())
                     .map(|p| p.to_string_lossy().into_owned())
             });
-            if let Some(path) = &dropped {
-                self.secret_path = path.clone();
-            }
             ui.horizontal(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.secret_path)
-                        .hint_text("/path/to/client_secret.json")
-                        .desired_width(420.0),
-                );
-                let add = ui.button("Add").clicked();
-                if self.busy.is_none()
-                    && (add || dropped.is_some())
-                    && !self.secret_path.trim().is_empty()
-                {
-                    match youtube::import_secret(self.secret_path.trim()) {
-                        Ok(()) => {
-                            self.has_secret = true;
-                            self.secret_path.clear();
-                            youtube::sign_out();
-                            self.push_log("Secret added.".into());
-                            self.page = Page::Videos;
-                        }
-                        Err(e) => self.push_log(format!("⚠ {e}")),
-                    }
+                let idle = self.busy.is_none();
+                if ui.add_enabled(idle, Button::new("Choose file…")).clicked() {
+                    self.choose_secret(ui.ctx());
+                }
+                ui.label("or");
+                ui.add(line_box(
+                    &mut self.secret_path,
+                    "/path/to/client_secret.json",
+                    360.0,
+                ));
+                let typed = !self.secret_path.trim().is_empty();
+                let add = ui
+                    .add_enabled(idle && typed, Button::new("Add"))
+                    .clicked()
+                    .then(|| self.secret_path.clone());
+                if let Some(path) = dropped.or(add) {
+                    self.add_secret(&path);
                 }
             });
             if self.has_secret
@@ -750,11 +749,7 @@ impl App {
                     .add_enabled(self.busy.is_none(), Button::new("Sign out"))
                     .clicked()
             {
-                youtube::sign_out();
-                self.videos.clear();
-                self.picked.clear();
-                self.links.clear();
-                self.set_changes(Vec::new(), Source::Undo);
+                self.sign_out();
                 self.push_log("Signed out.".into());
             }
         });

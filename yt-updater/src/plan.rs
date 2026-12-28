@@ -73,6 +73,10 @@ impl Job {
             return before.to_owned();
         }
         let new = fill(template, video);
+        // For example only {chapters}, on a video that has none.
+        if new.trim().is_empty() {
+            return before.to_owned();
+        }
         match self.mode {
             Mode::ReplaceAll => {
                 let kept = chapters(&video.description);
@@ -106,20 +110,17 @@ pub fn fill(template: &str, video: &Video) -> String {
 }
 
 /// The timestamp list YouTube turns into chapters: it starts at 0:00 and has
-/// at least three lines.
+/// at least three lines, each with the time first or last.
 pub fn chapters(description: &str) -> String {
     let time = |line: &str| -> Option<u32> {
-        let word = line
-            .trim_start_matches(|c: char| !c.is_ascii_digit() && !c.is_alphabetic())
-            .split(|c: char| !c.is_ascii_digit() && c != ':')
-            .next()?;
-        let parts: Vec<_> = word.trim_end_matches(':').split(':').collect();
-        if !(2..=3).contains(&parts.len()) {
-            return None;
-        }
-        parts
-            .iter()
-            .try_fold(0u32, |total, p| Some(total * 60 + p.parse::<u32>().ok()?))
+        let mut words = line
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+            .filter(|w| !w.is_empty());
+        let first = words.next()?;
+        [first, words.next_back().unwrap_or(first)]
+            .into_iter()
+            .find_map(seconds)
     };
     let lines: Vec<&str> = description.lines().collect();
     let Some(start) = lines.iter().position(|l| time(l) == Some(0)) else {
@@ -135,6 +136,23 @@ pub fn chapters(description: &str) -> String {
     } else {
         block.join("\n")
     }
+}
+
+/// Reads `1:05` or `1:02:03`.
+fn seconds(word: &str) -> Option<u32> {
+    let parts: Vec<_> = word.split(':').collect();
+    if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty() || p.len() > 2) {
+        return None;
+    }
+    parts
+        .iter()
+        .try_fold(0, |total, p| Some(total * 60 + p.parse::<u32>().ok()?))
+}
+
+/// Whether two texts match, ignoring the outer whitespace and line endings
+/// that YouTube may tidy up when it saves.
+pub fn same(a: &str, b: &str) -> bool {
+    a.replace("\r\n", "\n").trim() == b.replace("\r\n", "\n").trim()
 }
 
 /// Every web link in the text, without trailing punctuation.
@@ -197,7 +215,7 @@ pub struct Change {
 impl Change {
     /// `None` when the text stays the same.
     pub fn new(kind: Kind, id: &str, video: &Video, before: &str, after: String) -> Option<Self> {
-        (after != before).then(|| Self {
+        (!same(&after, before)).then(|| Self {
             kind,
             id: id.into(),
             video_id: video.id.clone(),
@@ -337,6 +355,19 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_result_never_blanks_a_description() {
+        let v = video("no chapters here");
+        let job = Job {
+            mode: Mode::ReplaceAll,
+            description: "{chapters}".into(),
+            ..Job::default()
+        };
+        let after = job.result(Kind::Description, &v.description, &v);
+        assert_eq!(after, v.description);
+        assert!(Change::new(Kind::Description, "v", &v, "a\r\nb", "a\nb\n".into()).is_none());
+    }
+
+    #[test]
     fn adding_happens_once() {
         let v = video("body");
         let mut job = Job {
@@ -355,6 +386,8 @@ mod tests {
     fn finds_chapters_and_links() {
         assert_eq!(chapters(CHAPTERS), CHAPTERS);
         assert_eq!(chapters("0:00 a\n1:00 b"), "");
+        let other = "▶ (0:00) Intro\nSetup - 1:05\n1:02:03: Done";
+        assert_eq!(chapters(&format!("hi\n{other}\n\nbye")), other);
         assert_eq!(chapters("at 5:00 we\n6:00"), "");
         assert_eq!(
             links("see (https://a.com/x). and http://b.com/w_(y), https:// no"),

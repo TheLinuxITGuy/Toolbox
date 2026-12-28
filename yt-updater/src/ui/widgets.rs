@@ -32,8 +32,23 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) {
         .corner_radius(20)
         .inner_margin(Margin::symmetric(8, 1))
         .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.set_max_height(16.0);
             ui.label(RichText::new(text).small().color(color));
         });
+}
+
+/// A one-line box as tall as the buttons beside it.
+pub fn line_box<'a>(text: &'a mut String, hint: &str, width: f32) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(text)
+        .hint_text(hint.to_owned())
+        .margin(Margin::symmetric(8, 6))
+        .desired_width(width)
+}
+
+/// "1 video", "2 videos".
+pub fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 pub fn title(ui: &mut Ui, p: &Palette, text: &str, help: &str) {

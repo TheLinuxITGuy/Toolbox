@@ -10,14 +10,13 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::plan::{Change, Job, Kind, Mode, Video};
+use crate::plan::{Change, Job, Kind, Mode, Video, same};
 use crate::store::{config_dir, write_atomic};
 
 const API: &str = "https://www.googleapis.com/youtube/v3";
 const SCOPE: &str = "https://www.googleapis.com/auth/youtube.force-ssl";
 
 /// The "Desktop app" OAuth client downloaded from Google Cloud.
-#[derive(Debug)]
 struct Secret {
     id: String,
     secret: String,
@@ -60,7 +59,11 @@ pub fn has_secret() -> bool {
 
 /// Checks the downloaded file and keeps a private copy.
 pub fn import_secret(path: &str) -> Result<(), String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("Could not read {path}: {e}"))?;
+    let path = match (path.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+        _ => path.to_owned(),
+    };
+    let text = fs::read_to_string(&path).map_err(|e| format!("Could not read {path}: {e}"))?;
     Secret::parse(&text)?;
     write_atomic(&config_dir().join("client_secret.json"), &text).map_err(|e| e.to_string())
 }
@@ -102,6 +105,32 @@ fn read_json(
     Err(format!("HTTP {} {reason}: {message}", status.as_u16()))
 }
 
+/// What a failed write means for the rest of the run.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Failure {
+    /// This change can't be made; the others can.
+    Refused,
+    /// YouTube had a hiccup with this change; it is worth trying later.
+    Later,
+    /// Nothing else will work right now either.
+    Stop,
+}
+
+pub fn failure(error: &str) -> Failure {
+    let limits = ["quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded"];
+    if error.starts_with("Network error")
+        || error.starts_with("HTTP 401")
+        || error.starts_with("HTTP 429")
+        || limits.iter().any(|l| error.contains(l))
+    {
+        Failure::Stop
+    } else if error.starts_with("HTTP 5") {
+        Failure::Later
+    } else {
+        Failure::Refused
+    }
+}
+
 pub struct Client {
     agent: ureq::Agent,
     base: String,
@@ -120,22 +149,24 @@ impl Client {
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .and_then(|v| v["refresh_token"].as_str().map(str::to_owned));
-        let refreshed = saved.and_then(|refresh| {
+        let refreshed = saved.map(|refresh| {
             read_json(agent.post(&secret.token_uri).send_form([
                 ("client_id", secret.id.as_str()),
                 ("client_secret", secret.secret.as_str()),
                 ("refresh_token", refresh.as_str()),
                 ("grant_type", "refresh_token"),
             ]))
-            .map_err(|e| {
-                log(format!(
-                    "Saved login no longer works ({e}). Signing in again."
-                ))
-            })
-            .ok()
         });
         let token = match refreshed {
-            Some(t) => t,
+            Some(Ok(token)) => token,
+            // Signing in again would not help while Google can't be reached.
+            Some(Err(e)) if e.starts_with("Network error") || e.starts_with("HTTP 5") => {
+                return Err(e);
+            }
+            Some(Err(e)) => {
+                log(format!("The saved login has ended ({e})."));
+                browser_login(&agent, &secret, log, cancel)?
+            }
             None => browser_login(&agent, &secret, log, cancel)?,
         };
         if let Some(refresh) = token["refresh_token"].as_str() {
@@ -347,14 +378,22 @@ impl Client {
     }
 
     /// Writes one change, unless the text was edited since the preview.
-    /// Returns the ID of a newly posted comment.
+    /// A change that is already in place counts as written, so a run that was
+    /// cut off can be repeated. Returns the ID of a newly posted comment.
     pub fn write(&self, channel: &str, change: &Change) -> Result<Option<String>, String> {
         const STALE: &str = "Edited since the preview, so it was left alone. Preview again.";
         match change.kind {
             Kind::Description => {
                 let mut found = self.get("videos", &[("part", "snippet"), ("id", &change.id)])?;
                 let now = found["items"][0]["snippet"].take();
-                if now["description"].as_str() != Some(&change.before) {
+                if now.is_null() {
+                    return Err("The video was not found".into());
+                }
+                let current = now["description"].as_str().unwrap_or("");
+                if same(current, &change.after) {
+                    return Ok(None);
+                }
+                if !same(current, &change.before) {
                     return Err(STALE.into());
                 }
                 // YouTube clears any of these fields that are left out of an update.
@@ -374,18 +413,27 @@ impl Client {
                 self.send("PUT", "videos", &body)?;
             }
             Kind::Comment => {
-                if self.comment_text(&change.id)?.as_deref() != Some(&change.before) {
+                let current = self
+                    .comment_text(&change.id)?
+                    .ok_or("The comment was not found")?;
+                if same(&current, &change.after) {
+                    return Ok(None);
+                }
+                if !same(&current, &change.before) {
                     return Err(STALE.into());
                 }
                 let body = json!({ "id": change.id, "snippet": { "textOriginal": change.after } });
                 self.send("PUT", "comments", &body)?;
             }
             Kind::NewComment => {
-                if self
+                let mine = self
                     .my_comments(channel, &change.video_id)?
-                    .is_none_or(|mine| !mine.is_empty())
-                {
-                    return Err("You already have a comment here, or comments are off.".into());
+                    .ok_or("Comments are turned off")?;
+                if let Some((id, _)) = mine.iter().find(|(_, text)| same(text, &change.after)) {
+                    return Ok(Some(id.clone()));
+                }
+                if !mine.is_empty() {
+                    return Err("You already have a comment here".into());
                 }
                 let body = json!({ "snippet": {
                     "videoId": change.video_id,
@@ -398,7 +446,10 @@ impl Client {
                 return Ok(id.map(str::to_owned));
             }
             Kind::DeleteComment => {
-                if self.comment_text(&change.id)?.as_deref() != Some(&change.before) {
+                let Some(current) = self.comment_text(&change.id)? else {
+                    return Ok(None); // already gone
+                };
+                if !same(&current, &change.before) {
                     return Err(STALE.into());
                 }
                 self.delete("comments", &change.id)?;
@@ -683,10 +734,31 @@ mod tests {
             .unwrap();
         assert_eq!(changes[0].kind, Kind::NewComment);
         assert_eq!(client.write("ME", &changes[0]).unwrap(), Some("c9".into()));
-        assert!(client.write("ME", &changes[0]).is_err());
+        // Repeating it finds the comment instead of posting a second one.
+        assert_eq!(client.write("ME", &changes[0]).unwrap(), Some("c9".into()));
         let posted: Vec<String> = asked.iter().collect();
         assert!(posted[2].starts_with("POST /commentThreads?part=snippet"));
         assert_eq!(posted.len(), 4);
+    }
+
+    #[test]
+    fn a_repeated_write_is_not_sent_twice() {
+        // YouTube dropped the trailing newline when it saved the text.
+        let current = json!({"items": [{"snippet": {"title": "T", "description": "new"}}]});
+        let (client, asked) = fake(vec![current]);
+        client
+            .write("ME", &change(Kind::Description, "v1", "old", "new\n"))
+            .unwrap();
+        assert_eq!(asked.iter().count(), 1, "only the check");
+    }
+
+    #[test]
+    fn failures_that_should_keep_the_queue() {
+        assert_eq!(failure("Network error: timeout"), Failure::Stop);
+        assert_eq!(failure("HTTP 403 quotaExceeded: x"), Failure::Stop);
+        assert_eq!(failure("HTTP 500 backendError: x"), Failure::Later);
+        assert_eq!(failure("HTTP 403 forbidden: x"), Failure::Refused);
+        assert_eq!(failure("Edited since the preview"), Failure::Refused);
     }
 
     #[test]

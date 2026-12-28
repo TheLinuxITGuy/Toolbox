@@ -1,7 +1,47 @@
 # TLIG YouTube Updater
 
-Bulk edit your YouTube video descriptions and your own comments, with a preview
-before anything is written and undo afterwards.
+Bulk edit your YouTube video descriptions and your own comments from one desktop
+app. You see every change before it is written, and you can undo it afterwards.
+Built in Rust with egui.
+
+![The Videos page, with videos ticked for editing](screenshots/videos.png)
+
+The screenshots use sample data.
+
+## Features
+
+### Pick your videos
+* Loads every upload on your channel.
+* Search by title and filter by date range.
+* Tick exactly the videos you want to change.
+* **Protect** a video so that neither it nor its comments are changed.
+
+### Four ways to edit
+* **Find and replace** with as many rules as you like.
+* **Replace all** to swap the whole description, comment, or both.
+* **Add to top** or **Add to bottom**, without repeating text that is already there.
+
+![The Edit page](screenshots/edit.png)
+
+### Save time
+* **Templates** store your usual description and comment.
+* **Placeholders** `{title}`, `{url}`, `{date}` and `{chapters}` are filled in for each video
+  (not in find and replace).
+* **Keep chapters** carries each video's timestamps over during Replace all.
+* **Post missing comments** adds your comment where you don't have one yet.
+
+### Stay safe
+* **Review** shows the old and new lines before anything is written.
+* Text edited since the preview is left alone.
+* The old text is backed up, and **History** undoes a whole run.
+* Videos with several of your comments start unticked in Replace all and Add modes.
+
+![The Review page](screenshots/review.png)
+
+### Upkeep
+* **Link check** finds dead links in your descriptions.
+* **Queue** keeps unfinished changes when the daily quota runs out, so you can resume later.
+* **Color themes**, including following your Omarchy theme.
 
 ## Google setup (once)
 
@@ -11,39 +51,33 @@ before anything is written and undo afterwards.
 
 ## Build and run
 
-On Linux (needs Rust 1.92 or newer):
+You need Rust 1.92 or newer.
+
+On Linux, install it into `~/.local`:
 
 ```bash
 make install
 ```
 
-On macOS:
+Or run it directly (also the way to try it on macOS, which is untested):
 
 ```bash
 cargo run --release
 ```
 
-## Use
-
-1. In **Settings**, drop the secret JSON onto the window and choose **Add**.
-2. **Videos:** load your videos, then search by title or date and tick the ones to change.
-   **Protect** keeps a video from ever being changed.
-3. **Edit:** find and replace, replace all, or add to the top or bottom.
-   Templates save your usual text. `{title}`, `{url}`, `{date}` and `{chapters}`
-   are filled in per video (not in find and replace).
-4. **Review:** check the differences and apply.
-
-**Link check** finds dead links in the ticked videos. **History** undoes a run and
-resumes changes left over when the daily quota ran out.
-
-The first load opens your browser to sign in.
+Then open **Settings**, drop the secret JSON onto the window and choose **Add**.
+The first time you load your videos, your browser opens to sign in.
 
 ## Good to know
 
-- The API can't pin comments. It can edit your pinned comment; try one video first and check the pin.
-- Each edit costs 50 quota units, so about 200 edits a day on the usual limit.
-  The rest waits under **History** until you resume it.
-- While the consent screen is in testing, Google ends the login after 7 days
+* The YouTube API can't pin comments. Pin new ones in YouTube, and check that an
+  edited pinned comment is still pinned.
+* Each write costs 50 quota units, so about 200 writes a day on the usual limit.
+* Undoing a posted comment deletes it.
+* While the consent screen is in testing, Google ends the login after 7 days
   and the app asks you to sign in again.
-- Everything is kept in `~/.config/tlig-yt-updater/`, including a backup of the
-  old text from each run. Never commit your secret.
+* Everything is kept in `~/.config/tlig-yt-updater/`. Never commit your secret.
+
+## License
+
+[MIT](LICENSE)

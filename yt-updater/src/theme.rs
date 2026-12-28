@@ -127,13 +127,13 @@ fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 pub struct Palette {
     dark: bool,
     pub bg: Color32,
-    card: Color32,
-    line: Color32,
+    pub card: Color32,
+    pub line: Color32,
     pub text: Color32,
-    dim: Color32,
-    accent: Color32,
+    pub dim: Color32,
+    pub accent: Color32,
     pub good: Color32,
-    warn: Color32,
+    pub warn: Color32,
     pub bad: Color32,
 }
 

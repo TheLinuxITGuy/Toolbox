@@ -10,18 +10,11 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::plan::{Change, Job, Kind};
+use crate::plan::{Change, Job, Kind, Mode, Video};
 use crate::store::{config_dir, write_atomic};
 
 const API: &str = "https://www.googleapis.com/youtube/v3";
 const SCOPE: &str = "https://www.googleapis.com/auth/youtube.force-ssl";
-
-#[derive(Clone)]
-pub struct Video {
-    pub id: String,
-    pub title: String,
-    pub description: String,
-}
 
 /// The "Desktop app" OAuth client downloaded from Google Cloud.
 #[derive(Debug)]
@@ -173,14 +166,30 @@ impl Client {
         )
     }
 
-    fn put(&self, path: &str, body: &Value) -> Result<(), String> {
+    /// PUT updates, POST creates.
+    fn send(&self, method: &str, path: &str, body: &Value) -> Result<Value, String> {
+        let url = format!("{}/{path}", self.base);
+        let request = if method == "POST" {
+            self.agent.post(url)
+        } else {
+            self.agent.put(url)
+        };
         read_json(
-            self.agent
-                .put(format!("{}/{path}", self.base))
+            request
                 .query("part", "snippet")
                 .header("Authorization", format!("Bearer {}", self.token))
                 .header("Content-Type", "application/json")
                 .send(body.to_string()),
+        )
+    }
+
+    fn delete(&self, path: &str, id: &str) -> Result<(), String> {
+        read_json(
+            self.agent
+                .delete(format!("{}/{path}", self.base))
+                .query("id", id)
+                .header("Authorization", format!("Bearer {}", self.token))
+                .call(),
         )
         .map(drop)
     }
@@ -204,8 +213,7 @@ impl Client {
         }
     }
 
-    /// Your channel ID and all your uploads.
-    pub fn videos(&self) -> Result<(String, Vec<Video>), String> {
+    pub fn channel(&self) -> Result<(String, String), String> {
         let channel = self.get("channels", &[("part", "contentDetails"), ("mine", "true")])?;
         let channel = &channel["items"][0];
         let id = channel["id"]
@@ -214,11 +222,17 @@ impl Client {
         let uploads = channel["contentDetails"]["relatedPlaylists"]["uploads"]
             .as_str()
             .ok_or("No uploads playlist")?;
+        Ok((id.into(), uploads.into()))
+    }
+
+    /// All your uploads, newest first.
+    pub fn videos(&self) -> Result<Vec<Video>, String> {
+        let (_, uploads) = self.channel()?;
         let items = self.all(
             "playlistItems",
             &[
                 ("part", "contentDetails"),
-                ("playlistId", uploads),
+                ("playlistId", &uploads),
                 ("maxResults", "50"),
             ],
         )?;
@@ -226,71 +240,116 @@ impl Client {
             .iter()
             .filter_map(|i| i["contentDetails"]["videoId"].as_str())
             .collect();
+        self.details(&ids)
+    }
+
+    /// The current title and description of these videos.
+    pub fn details(&self, ids: &[&str]) -> Result<Vec<Video>, String> {
         let mut videos = Vec::new();
         for batch in ids.chunks(50) {
-            let found = self.get("videos", &[("part", "snippet"), ("id", &batch.join(","))])?;
+            let found = self.get(
+                "videos",
+                &[("part", "snippet,status"), ("id", &batch.join(","))],
+            )?;
             for v in found["items"].as_array().into_iter().flatten() {
                 let s = |k: &str| v["snippet"][k].as_str().unwrap_or("").to_owned();
                 videos.push(Video {
                     id: v["id"].as_str().unwrap_or("").into(),
                     title: s("title"),
                     description: s("description"),
+                    date: s("publishedAt").chars().take(10).collect(),
+                    private: v["status"]["privacyStatus"] == "private",
                 });
             }
         }
-        Ok((id.into(), videos))
+        Ok(videos)
     }
 
-    /// Changes to your own top-level comments on one video.
+    /// Your own top-level comments on a video, as (ID, text).
+    /// `None` when comments are turned off.
+    fn my_comments(
+        &self,
+        channel: &str,
+        video_id: &str,
+    ) -> Result<Option<Vec<(String, String)>>, String> {
+        let threads = self.all(
+            "commentThreads",
+            &[
+                ("part", "snippet"),
+                ("videoId", video_id),
+                ("maxResults", "100"),
+                ("textFormat", "plainText"),
+            ],
+        );
+        let threads = match threads {
+            Err(e) if e.contains("commentsDisabled") => return Ok(None),
+            other => other?,
+        };
+        Ok(Some(
+            threads
+                .iter()
+                .map(|t| &t["snippet"]["topLevelComment"])
+                .filter(|c| c["snippet"]["authorChannelId"]["value"].as_str() == Some(channel))
+                .filter_map(|c| {
+                    Some((
+                        c["id"].as_str()?.to_owned(),
+                        c["snippet"]["textOriginal"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect(),
+        ))
+    }
+
+    /// Comment edits, or a new comment where you have none.
     pub fn comment_changes(
         &self,
         channel: &str,
         video: &Video,
         job: &Job,
     ) -> Result<Vec<Change>, String> {
-        let threads = self.all(
-            "commentThreads",
-            &[
-                ("part", "snippet"),
-                ("videoId", &video.id),
-                ("maxResults", "100"),
-                ("textFormat", "plainText"),
-            ],
-        );
-        let threads = match threads {
-            Err(e) if e.contains("commentsDisabled") => return Ok(Vec::new()),
-            other => other?,
+        // Private videos can't take comments.
+        if video.private {
+            return Ok(Vec::new());
+        }
+        let Some(mine) = self.my_comments(channel, &video.id)? else {
+            return Ok(Vec::new());
         };
-        let mine: Vec<&Value> = threads
-            .iter()
-            .map(|t| &t["snippet"]["topLevelComment"])
-            .filter(|c| c["snippet"]["authorChannelId"]["value"].as_str() == Some(channel))
-            .collect();
-        // Replacing all of several comments would make them identical.
-        let unsure = mine.len() > 1 && matches!(job, Job::ReplaceAll { .. });
+        if mine.is_empty() && job.posts_missing() {
+            let text = job.result(Kind::NewComment, "", video);
+            return Ok(Change::new(Kind::NewComment, &video.id, video, "", text)
+                .into_iter()
+                .collect());
+        }
+        // Changing several comments the same way is rarely what anyone wants.
+        let unsure = mine.len() > 1 && job.mode != Mode::FindReplace;
         Ok(mine
-            .into_iter()
-            .filter_map(|c| {
-                let mut change = Change::new(
-                    Kind::Comment,
-                    c["id"].as_str()?,
-                    &video.id,
-                    &video.title,
-                    c["snippet"]["textOriginal"].as_str()?,
-                    job,
-                )?;
+            .iter()
+            .filter_map(|(id, before)| {
+                let after = job.result(Kind::Comment, before, video);
+                let mut change = Change::new(Kind::Comment, id, video, before, after)?;
                 if unsure {
                     change.selected = false;
-                    change.note = Some("You have several comments here. Tick the one to replace.");
+                    change.note = Some("You have several comments here. Tick the one to change.");
                 }
                 Some(change)
             })
             .collect())
     }
 
+    fn comment_text(&self, id: &str) -> Result<Option<String>, String> {
+        let found = self.get(
+            "comments",
+            &[("part", "snippet"), ("id", id), ("textFormat", "plainText")],
+        )?;
+        Ok(found["items"][0]["snippet"]["textOriginal"]
+            .as_str()
+            .map(str::to_owned))
+    }
+
     /// Writes one change, unless the text was edited since the preview.
-    pub fn write(&self, change: &Change) -> Result<(), String> {
-        const STALE: &str = "edited since the preview, so it was left alone. Preview again.";
+    /// Returns the ID of a newly posted comment.
+    pub fn write(&self, channel: &str, change: &Change) -> Result<Option<String>, String> {
+        const STALE: &str = "Edited since the preview, so it was left alone. Preview again.";
         match change.kind {
             Kind::Description => {
                 let mut found = self.get("videos", &[("part", "snippet"), ("id", &change.id)])?;
@@ -311,24 +370,41 @@ impl Client {
                         snippet[key] = value.clone();
                     }
                 }
-                self.put("videos", &json!({ "id": change.id, "snippet": snippet }))
+                let body = json!({ "id": change.id, "snippet": snippet });
+                self.send("PUT", "videos", &body)?;
             }
             Kind::Comment => {
-                let found = self.get(
-                    "comments",
-                    &[
-                        ("part", "snippet"),
-                        ("id", &change.id),
-                        ("textFormat", "plainText"),
-                    ],
-                )?;
-                if found["items"][0]["snippet"]["textOriginal"].as_str() != Some(&change.before) {
+                if self.comment_text(&change.id)?.as_deref() != Some(&change.before) {
                     return Err(STALE.into());
                 }
                 let body = json!({ "id": change.id, "snippet": { "textOriginal": change.after } });
-                self.put("comments", &body)
+                self.send("PUT", "comments", &body)?;
+            }
+            Kind::NewComment => {
+                if self
+                    .my_comments(channel, &change.video_id)?
+                    .is_none_or(|mine| !mine.is_empty())
+                {
+                    return Err("You already have a comment here, or comments are off.".into());
+                }
+                let body = json!({ "snippet": {
+                    "videoId": change.video_id,
+                    "topLevelComment": { "snippet": { "textOriginal": change.after } },
+                }});
+                let made = self.send("POST", "commentThreads", &body)?;
+                let id = made["snippet"]["topLevelComment"]["id"]
+                    .as_str()
+                    .or(made["id"].as_str());
+                return Ok(id.map(str::to_owned));
+            }
+            Kind::DeleteComment => {
+                if self.comment_text(&change.id)?.as_deref() != Some(&change.before) {
+                    return Err(STALE.into());
+                }
+                self.delete("comments", &change.id)?;
             }
         }
+        Ok(None)
     }
 }
 
@@ -507,14 +583,35 @@ mod tests {
         (client, rx)
     }
 
-    fn rules() -> Job {
-        Job::FindReplace {
+    fn job(mode: Mode) -> Job {
+        Job {
+            mode,
             rules: vec![crate::plan::Rule {
                 find: "old".into(),
                 replace: "new".into(),
             }],
-            comments: true,
+            comments_too: true,
+            comment: "new".into(),
+            post_missing: true,
+            ..Job::default()
         }
+    }
+
+    fn video() -> Video {
+        Video {
+            id: "v1".into(),
+            title: "T".into(),
+            ..Video::default()
+        }
+    }
+
+    fn change(kind: Kind, id: &str, before: &str, after: &str) -> Change {
+        Change::new(kind, id, &video(), before, after.into()).unwrap()
+    }
+
+    fn comment(id: &str, who: &str, text: &str) -> Value {
+        json!({"snippet": {"topLevelComment": {"id": id, "snippet": {
+            "authorChannelId": {"value": who}, "textOriginal": text}}}})
     }
 
     #[test]
@@ -523,8 +620,9 @@ mod tests {
             "title": "T", "categoryId": "28", "tags": ["a"], "description": "old"
         }}]});
         let (client, asked) = fake(vec![current, json!({})]);
-        let change = Change::new(Kind::Description, "v1", "v1", "T", "old", &rules()).unwrap();
-        client.write(&change).unwrap();
+        client
+            .write("ME", &change(Kind::Description, "v1", "old", "new"))
+            .unwrap();
         asked.recv().unwrap();
         let put = asked.recv().unwrap();
         assert!(put.starts_with("PUT /videos?part=snippet"), "{put}");
@@ -536,54 +634,59 @@ mod tests {
     }
 
     #[test]
-    fn text_edited_since_the_preview_is_not_overwritten() {
-        let current = json!({"items": [{"snippet": {"textOriginal": "old, then edited"}}]});
-        let (client, asked) = fake(vec![current]);
-        let change = Change::new(Kind::Comment, "c1", "v1", "T", "old", &rules()).unwrap();
-        assert!(client.write(&change).unwrap_err().contains("edited since"));
-        assert!(asked.recv().unwrap().starts_with("GET /comments?"));
-        assert!(asked.recv().is_err(), "nothing was written");
+    fn text_edited_since_the_preview_is_not_overwritten_or_deleted() {
+        for kind in [Kind::Comment, Kind::DeleteComment] {
+            let current = json!({"items": [{"snippet": {"textOriginal": "old, then edited"}}]});
+            let (client, asked) = fake(vec![current]);
+            let error = client.write("ME", &change(kind, "c1", "old", "new"));
+            assert!(error.unwrap_err().contains("Edited since"));
+            assert!(asked.recv().unwrap().starts_with("GET /comments?"));
+            assert!(asked.recv().is_err(), "nothing was written");
+        }
     }
 
     #[test]
     fn only_your_own_comments_change() {
-        let comment = |id: &str, who: &str| {
-            json!({"snippet": {"topLevelComment": {"id": id, "snippet": {
-                "authorChannelId": {"value": who}, "textOriginal": "old"}}}})
-        };
         let (client, _asked) = fake(vec![
-            json!({"items": [comment("c1", "ME")], "nextPageToken": "2"}),
-            json!({"items": [comment("c2", "SOMEONE")]}),
+            json!({"items": [comment("c1", "ME", "old")], "nextPageToken": "2"}),
+            json!({"items": [comment("c2", "SOMEONE", "old")]}),
         ]);
-        let video = Video {
-            id: "v1".into(),
-            title: "T".into(),
-            description: String::new(),
-        };
-        let changes = client.comment_changes("ME", &video, &rules()).unwrap();
+        let changes = client
+            .comment_changes("ME", &video(), &job(Mode::FindReplace))
+            .unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].id, "c1");
     }
 
     #[test]
-    fn replace_all_does_not_guess_between_several_comments() {
-        let comment = |id: &str| {
-            json!({"snippet": {"topLevelComment": {"id": id, "snippet": {
-                "authorChannelId": {"value": "ME"}, "textOriginal": id}}}})
-        };
-        let (client, _asked) = fake(vec![json!({"items": [comment("c1"), comment("c2")]})]);
-        let video = Video {
-            id: "v1".into(),
-            title: "T".into(),
-            description: String::new(),
-        };
-        let job = Job::ReplaceAll {
-            description: String::new(),
-            comment: "new".into(),
-        };
-        let changes = client.comment_changes("ME", &video, &job).unwrap();
+    fn several_comments_start_unticked() {
+        let (client, _asked) = fake(vec![
+            json!({"items": [comment("c1", "ME", "a"), comment("c2", "ME", "b")]}),
+        ]);
+        let changes = client
+            .comment_changes("ME", &video(), &job(Mode::ReplaceAll))
+            .unwrap();
         assert_eq!(changes.len(), 2);
         assert!(changes.iter().all(|c| !c.selected && c.note.is_some()));
+    }
+
+    #[test]
+    fn a_missing_comment_is_posted_once() {
+        let (client, asked) = fake(vec![
+            json!({"items": [comment("c1", "OTHER", "hi")]}),
+            json!({"items": []}),
+            json!({"snippet": {"topLevelComment": {"id": "c9"}}}),
+            json!({"items": [comment("c9", "ME", "new")]}),
+        ]);
+        let changes = client
+            .comment_changes("ME", &video(), &job(Mode::ReplaceAll))
+            .unwrap();
+        assert_eq!(changes[0].kind, Kind::NewComment);
+        assert_eq!(client.write("ME", &changes[0]).unwrap(), Some("c9".into()));
+        assert!(client.write("ME", &changes[0]).is_err());
+        let posted: Vec<String> = asked.iter().collect();
+        assert!(posted[2].starts_with("POST /commentThreads?part=snippet"));
+        assert_eq!(posted.len(), 4);
     }
 
     #[test]

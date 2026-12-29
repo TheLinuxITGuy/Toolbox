@@ -7,6 +7,9 @@
 # builds it as you and installs it system wide (it asks for your password
 # through sudo). Run it again at any time to update Toolbox.
 #
+# On NixOS it builds Toolbox with Nix and adds it to your user profile instead;
+# TOOLBOX_DIR isn't used there.
+#
 # Optional settings, put before "bash" (for example "| TOOLBOX_NO_LAUNCH=1 bash"):
 #   TOOLBOX_DIR=/path      where the source lives (default ~/Toolbox)
 #   TOOLBOX_BRANCH=name    branch to build (default main)
@@ -31,7 +34,7 @@ die() {
     exit 1
 }
 
-# Prints arch, debian, fedora or silverblue.
+# Prints arch, debian, fedora, silverblue or nixos.
 detect_distro() {
     if [[ -e /run/ostree-booted ]]; then
         echo silverblue
@@ -48,9 +51,10 @@ detect_distro() {
             arch) echo arch; return ;;
             debian | ubuntu) echo debian; return ;;
             fedora | rhel) echo fedora; return ;;
+            nixos) echo nixos; return ;;
         esac
     done
-    die "unsupported distro '$id'. Toolbox supports Arch, Debian (Ubuntu, Mint, Pop!_OS), Fedora and Silverblue."
+    die "unsupported distro '$id'. Toolbox supports Arch, Debian (Ubuntu, Mint, Pop!_OS), Fedora, Silverblue and NixOS."
 }
 
 # Package managers get </dev/null so they can never read this script's
@@ -130,16 +134,44 @@ ensure_rust() {
     cargo_at_least "$want" || die "Toolbox needs Rust $want or newer, but cargo is still older."
 }
 
+# Builds Toolbox with Nix into the user's own profile. Needs no root and leaves
+# the system configuration alone.
+install_nixos() {
+    local url="${REPO_URL%.git}/archive/$1.tar.gz"
+    [[ ! -e $HOME/.nix-profile/manifest.json ]] ||
+        die "your profile is managed by 'nix profile'. Install Toolbox with: nix profile install github:TheLinuxITGuy/Toolbox"
+    step "Building and installing Toolbox (the first build takes a few minutes)"
+    # Always fetch the newest version, not a copy from the last hour.
+    nix-env --option tarball-ttl 0 -f "$url" -i </dev/null
+}
+
+launch_toolbox() {
+    if [[ -z ${TOOLBOX_NO_LAUNCH:-} && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
+        local bin
+        bin=$(command -v linux-toolbox || echo "$1")
+        setsid -f "$bin" </dev/null >/dev/null 2>&1 || true
+    fi
+}
+
 main() {
     local dir=${TOOLBOX_DIR:-$HOME/Toolbox}
     local branch=${TOOLBOX_BRANCH:-main}
 
     [[ $EUID -ne 0 ]] ||
         die "run this as your normal user, not as root or with sudo. It asks for your password when it needs it."
-    command -v sudo >/dev/null || die "sudo is needed to install system packages."
 
     local distro
     distro=$(detect_distro)
+
+    if [[ $distro == nixos ]]; then
+        printf '%sThe Linux IT Guy Toolbox installer%s (%s)\n' "$BOLD" "$RESET" "$distro"
+        install_nixos "$branch"
+        printf '\n%sDone.%s Open %sTLIG Toolbox%s from your app menu.\n' "$BOLD" "$RESET" "$BOLD" "$RESET"
+        echo "To update later, run the same install command again."
+        launch_toolbox "$HOME/.nix-profile/bin/linux-toolbox"
+        return
+    fi
+    command -v sudo >/dev/null || die "sudo is needed to install system packages."
 
     printf '%sThe Linux IT Guy Toolbox installer%s (%s)\n' "$BOLD" "$RESET" "$distro"
     echo "Your password stays hidden while you type it."
@@ -171,11 +203,7 @@ main() {
     printf '\n%sDone.%s Open %sTLIG Toolbox%s from your app menu.\n' "$BOLD" "$RESET" "$BOLD" "$RESET"
     echo "To update later, run the same install command again."
 
-    if [[ -z ${TOOLBOX_NO_LAUNCH:-} && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
-        local bin
-        bin=$(command -v linux-toolbox || echo /usr/local/bin/linux-toolbox)
-        setsid -f "$bin" </dev/null >/dev/null 2>&1 || true
-    fi
+    launch_toolbox /usr/local/bin/linux-toolbox
 }
 
 main "$@"

@@ -1,6 +1,10 @@
 # Rust build output
 /target/
 
+# Nix build output
+/result
+/result-*
+
 # Logs, temporary and editor files
 *.log
 *.tmp

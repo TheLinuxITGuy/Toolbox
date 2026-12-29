@@ -3,11 +3,14 @@
 #   Category      Group heading in the Apps tab (empty = "Other").
 #   Label         Name shown in the UI.
 #   Package Name  Native package(s), space-separated. Prefix a token with
-#                 arch: / debian: / fedora: to use it only on that distro;
-#                 prefixed tokens replace the unprefixed ones there.
+#                 arch: / debian: / fedora: / nixos: to use it only on that
+#                 distro; prefixed tokens replace the unprefixed ones there.
 #                 "fedora:-" means "no native package on Fedora".
+#                 On NixOS these are nixpkgs names, and nixos:programs.steam
+#                 switches on programs.steam instead of adding a package.
 #   Flatpak ID    Flathub application ID (e.g. com.brave.Browser).
-#   Exec Name     Command used by the Launch button for the native package.
+#   Exec Name     Command used by the Launch button for the native package
+#                 (takes the same distro prefixes).
 #   Notes         Free text shown next to the label (searchable).
 # A row may fill both Package Name and Flatpak ID; the UI then offers both.
 # Fields containing commas must be "quoted".
@@ -24,7 +27,7 @@ Browsers,Zen,,app.zen_browser.zen,zen-browser,
 Communication,Discord,,com.discordapp.Discord,discord,
 Communication,Signal,,org.signal.Signal,signal-desktop,
 Communication,Slack,,com.slack.Slack,slack,
-Communication,Telegram,telegram-desktop,,telegram-desktop,Fedora: needs RPM Fusion
+Communication,Telegram,telegram-desktop,,telegram-desktop nixos:Telegram,Fedora: needs RPM Fusion
 Communication,Thunderbird,thunderbird,,thunderbird,
 Dev Tools,Bottles,,com.usebottles.bottles,bottles,
 Dev Tools,Boxes,,org.gnome.Boxes,gnome-boxes,
@@ -39,7 +42,7 @@ Gaming,ProtonPlus,,com.vysp3r.ProtonPlus,protonplus,
 Gaming,ProtonUp-Qt,,net.davidotek.pupgui2,protonup-qt,
 Gaming,RetroArch,retroarch,,retroarch,
 Gaming,Sober,,org.vinegarhq.Sober,sober,
-Gaming,Steam,steam,,steam,Native package (Arch: multilib; Fedora: RPM Fusion)
+Gaming,Steam,steam nixos:programs.steam,,steam,Native package (Arch: multilib; Fedora: RPM Fusion; NixOS: allowUnfree)
 Gaming,Steam,,com.valvesoftware.Steam,steam,Flatpak
 Multimedia,Audacity,audacity,,audacity,
 Multimedia,GIMP,,org.gimp.GIMP,gimp,

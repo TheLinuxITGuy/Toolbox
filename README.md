@@ -13,12 +13,13 @@ A fast Rust desktop app for installing or removing apps, changing your mouse cur
 > ![Static Badge](https://img.shields.io/badge/Debian-%230B0E13?style=for-the-badge&logo=debian&logoColor=%234285F4)
 > ![Static Badge](https://img.shields.io/badge/Fedora-%230B0E13?style=for-the-badge&logo=fedora&logoColor=%234285F4)
 > ![Static Badge](https://img.shields.io/badge/Silverblue-%230B0E13?style=for-the-badge&logo=fedora&logoColor=%234285F4)
+> ![Static Badge](https://img.shields.io/badge/NixOS-%230B0E13?style=for-the-badge&logo=nixos&logoColor=%234285F4)
 
 ## Features
 
 - **Action queue.** Add Install/Remove for any app (system package or Flatpak), a cursor theme, *Update system* and *Update Flatpaks*. You can reorder items (⬆/⬇), remove them (✖) or clear the queue, then press **Apply / Run Queue**. *Update system* and *Update Flatpaks* always run first, so apps install onto an up-to-date system. The run panel shows each step's live state, a progress bar and a full log. *Stop after current step* lets you cancel cleanly. Steps that succeeded leave the queue; failed steps stay so you can retry them.
 - **One authentication per run.** Every privileged step goes to a single helper process started with `pkexec` (see below).
-- **Installed-state detection** runs on a background thread at startup and after each run, using `pacman -Qq`, `dpkg-query` or `rpm -qa`, plus `flatpak list`. Each row shows only the actions that make sense, and installed apps get a ⏵ Launch button.
+- **Installed-state detection** runs on a background thread at startup and after each run, using `pacman -Qq`, `dpkg-query` or `rpm -qa` (on NixOS, Toolbox's own module and the commands on your system), plus `flatpak list`. Each row shows only the actions that make sense, and installed apps get a ⏵ Launch button.
 - **User-editable app list** (`apps_config.csv`), with *Edit* and *Reload* buttons in the Apps tab.
 - **Cursor themes.** Bibata Modern Classic, Bibata Modern Ice and KDE's Breeze are built in, and every cursor theme already on the system is listed too. Breeze ships with Toolbox, so it installs offline. You can queue a theme or apply it immediately.
 - **Color themes.** Pick from nine in the 🎨 Colors menu, and set how vivid they are. *Match system* follows your Omarchy theme and changes with it; on other desktops it is Dark. Your choice is saved in `~/.config/linux-toolbox/settings.conf`.
@@ -75,6 +76,8 @@ sudo dnf install -y git rust cargo gcc make polkit curl xz
 sudo rpm-ostree install -y git rust cargo gcc make
 ```
 
+**NixOS** uses its own steps, see [NixOS](#nixos).
+
 ### 2. Quick Launch
 
 Run this in the same terminal. It downloads, builds, installs and opens Toolbox:
@@ -85,13 +88,40 @@ cd ~ && git clone https://github.com/TheLinuxITGuy/Toolbox.git && cd Toolbox && 
 
 </details>
 
+## NixOS
+
+The install command above works on NixOS too. It builds Toolbox with Nix and adds it to your user profile, without root and without touching your configuration. To declare it in `/etc/nixos/configuration.nix` instead, add the module and rebuild:
+
+```nix
+imports = [
+  ./hardware-configuration.nix
+  "${builtins.fetchTarball "https://github.com/TheLinuxITGuy/Toolbox/archive/main.tar.gz"}/nix/module.nix"
+];
+programs.linux-toolbox.enable = true;
+```
+
+With a flake, use the `github:TheLinuxITGuy/Toolbox` input and its `nixosModules.default`.
+
+**How apps are installed.** Toolbox keeps the system apps you pick in `/etc/nixos/linux-toolbox.nix` and runs `nixos-rebuild`. The first time, it adds `./linux-toolbox.nix` to the `imports` in your `configuration.nix` and saves the original as `configuration.nix.before-toolbox`. Each change is built before it is switched to; if the build fails, your files are put back as they were. *Update system* updates the channel and rebuilds, and goes back to the old channel if the new one doesn't build. Flatpak is switched on the first time you need it; log out and back in after that to see Flatpak apps in your menu.
+
+**Limits**
+
+- Systems built from a flake or `system.nix` can't be edited by Toolbox. Flatpaks and cursors still work there.
+- Apps from your own configuration show as installed, but only you can remove them.
+- Desktops other than GNOME, COSMIC, Cinnamon, Xfce, MATE and Budgie may also need `security.polkit.enablePkexecWrapper = true;` for the password prompt. The module above sets it for you.
+- Steam needs `nixpkgs.config.allowUnfree = true;` in your configuration.
+
+To update, run the install command again. If you use the module, run `sudo nixos-rebuild switch` instead; it fetches the newest Toolbox. With a flake, update the input first.
+
+To uninstall, run `nix-env -e linux-toolbox`, or remove the lines you added. Delete `/etc/nixos/linux-toolbox.nix` and its import only if you also want the apps it lists gone.
+
 ## Use it
 
 Click **Install** or **Remove** on the apps you want, then **Apply / Run Queue** and enter your password once. On COSMIC, log out and back in to see a new cursor.
 
 ## Update or uninstall
 
-To update, run the install command again, or:
+On NixOS, see [NixOS](#nixos). Elsewhere, to update, run the install command again, or:
 
 ```bash
 cd ~/Toolbox && git pull && make && sudo make install
@@ -128,9 +158,9 @@ On first launch the starter list is copied to `~/.config/linux-toolbox/apps_conf
 |---|---|
 | `Category` | Group heading (empty → "Other") |
 | `Label` | Display name (**required**) |
-| `Package Name` | Native package(s), space-separated. `arch:`/`debian:`/`fedora:` prefixes override the unprefixed tokens on that distro; `fedora:-` = not available on Fedora |
+| `Package Name` | Native package(s), space-separated. `arch:`/`debian:`/`fedora:`/`nixos:` prefixes override the unprefixed tokens on that distro; `fedora:-` = not available on Fedora; `nixos:programs.steam` switches on that NixOS module |
 | `Flatpak ID` | Flathub app ID |
-| `Exec Name` | Command run by the Launch button for the native package |
+| `Exec Name` | Command run by the Launch button for the native package; takes the same prefixes |
 | `Notes` | Shown next to the label; searchable |
 
 Header names matter but column order doesn't. Lines starting with `#` are comments. A row can fill in both `Package Name` and `Flatpak ID` to offer both sources. Names are checked against a strict character set and may not start with `-`; rows that fail are skipped and a warning goes to the log. Example:

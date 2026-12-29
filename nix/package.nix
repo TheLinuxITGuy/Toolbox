@@ -3,6 +3,8 @@
   stdenv,
   rustPlatform,
   patchelf,
+  glib,
+  gsettings-desktop-schemas,
   libGL,
   libxkbcommon,
   wayland,
@@ -38,6 +40,12 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
 
   nativeBuildInputs = [ patchelf ];
+
+  # Used to set the cursor theme; see `gsettings` in src/engine.rs.
+  env = {
+    TOOLBOX_GSETTINGS = lib.getExe' glib "gsettings";
+    TOOLBOX_SCHEMA_DIR = glib.getSchemaPath gsettings-desktop-schemas;
+  };
 
   installPhase = ''
     runHook preInstall

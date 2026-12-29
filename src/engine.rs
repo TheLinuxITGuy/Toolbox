@@ -660,6 +660,29 @@ fn run_quiet(argv: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Runs `gsettings` and returns its output on success. NixOS has neither a
+/// guaranteed `gsettings` command nor a common place for schemas, so the Nix
+/// package builds in the paths of both.
+fn gsettings(args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new(option_env!("TOOLBOX_GSETTINGS").unwrap_or("gsettings"));
+    if let Some(schemas) = option_env!("TOOLBOX_SCHEMA_DIR") {
+        let dirs = env::var("GSETTINGS_SCHEMA_DIR")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| schemas.to_owned(), |v| format!("{v}:{schemas}"));
+        cmd.env("GSETTINGS_SCHEMA_DIR", dirs);
+    }
+    let out = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Starts a program detached from the UI (its exit status is reaped on a thread).
 pub fn launch(argv: &[&str]) -> io::Result<()> {
     let mut child = Command::new(argv[0])
@@ -1303,28 +1326,23 @@ pub fn discover_cursors() -> Vec<CursorTheme> {
 }
 
 pub fn current_cursor_theme() -> Option<String> {
-    capture(&[
-        "gsettings",
-        "get",
-        "org.gnome.desktop.interface",
-        "cursor-theme",
-    ])
-    .map(|s| s.trim().trim_matches('\'').to_owned())
-    .filter(|s| !s.is_empty())
-    .or_else(|| {
-        let index = xdg_dir("XDG_DATA_HOME", ".local/share").join("icons/default/index.theme");
-        let text = fs::read_to_string(index).ok()?;
-        text.lines().find_map(|l| {
-            Some(
-                l.strip_prefix("Inherits")?
-                    .trim_start()
-                    .strip_prefix('=')?
-                    .trim()
-                    .to_owned(),
-            )
+    gsettings(&["get", "org.gnome.desktop.interface", "cursor-theme"])
+        .map(|s| s.trim().trim_matches('\'').to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let index = xdg_dir("XDG_DATA_HOME", ".local/share").join("icons/default/index.theme");
+            let text = fs::read_to_string(index).ok()?;
+            text.lines().find_map(|l| {
+                Some(
+                    l.strip_prefix("Inherits")?
+                        .trim_start()
+                        .strip_prefix('=')?
+                        .trim()
+                        .to_owned(),
+                )
+            })
         })
-    })
-    .or_else(|| env::var("XCURSOR_THEME").ok())
+        .or_else(|| env::var("XCURSOR_THEME").ok())
 }
 
 /// Installs the theme if needed (user-level, no root) and applies it with
@@ -1387,17 +1405,11 @@ fn apply_cursor(theme: &str, out: &Out) -> Result<(), String> {
         ("org.gnome.desktop.interface", "GNOME/GTK settings"),
         ("org.cinnamon.desktop.interface", "Cinnamon"),
     ] {
-        if run_quiet(&["gsettings", "set", schema, "cursor-theme", theme]) {
+        if gsettings(&["set", schema, "cursor-theme", theme]).is_some() {
             applied.push(label);
         }
     }
-    if run_quiet(&[
-        "gsettings",
-        "set",
-        "org.mate.peripherals-mouse",
-        "cursor-theme",
-        theme,
-    ]) {
+    if gsettings(&["set", "org.mate.peripherals-mouse", "cursor-theme", theme]).is_some() {
         applied.push("MATE");
     }
     if has_cmd("plasma-apply-cursortheme") && run_quiet(&["plasma-apply-cursortheme", theme]) {

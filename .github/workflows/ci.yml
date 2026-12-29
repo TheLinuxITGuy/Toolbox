@@ -51,3 +51,16 @@ jobs:
 
       - name: cargo audit
         run: cargo audit
+
+  nix:
+    name: nix build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      - name: Build the package and run its tests
+        run: nix build --print-build-logs

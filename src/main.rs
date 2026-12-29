@@ -2,6 +2,7 @@
 //! `engine`; this file only draws state and turns clicks into queued tasks.
 
 mod engine;
+mod nixos;
 mod theme;
 
 use std::collections::{HashMap, VecDeque};
@@ -62,8 +63,31 @@ enum Ui2 {
     Launch(Vec<String>),
 }
 
+/// Whether one source of an app is on the system.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    /// The scan hasn't finished.
+    Unknown,
+    Missing,
+    Installed,
+    /// Comes from the user's own NixOS configuration, so Toolbox can't remove it.
+    Theirs,
+}
+
+impl Presence {
+    fn new(installed: Option<bool>) -> Self {
+        match installed {
+            None => Self::Unknown,
+            Some(false) => Self::Missing,
+            Some(true) => Self::Installed,
+        }
+    }
+}
+
 struct Toolbox {
     family: Option<Family>,
+    /// Why system packages can't be changed here, if they can't (NixOS).
+    native_blocked: Option<&'static str>,
     catalog: Catalog,
     scan: Option<SystemScan>,
     cursors: Vec<CursorTheme>,
@@ -99,10 +123,14 @@ impl Toolbox {
         let palette = Palette::new(settings, system.palette);
         palette.apply(ctx);
         let family = Family::detect();
+        let native_blocked = (family == Some(Family::NixOS))
+            .then(nixos::unmanageable)
+            .flatten();
         let (tx, rx) = mpsc::channel();
         let repaint = ctx.clone();
         let mut app = Self {
             family,
+            native_blocked,
             catalog: engine::load_catalog(family),
             scan: None,
             cursors: engine::builtin_cursors(),
@@ -406,6 +434,11 @@ impl Toolbox {
                 }
             });
         });
+        if self.family == Some(Family::NixOS) {
+            ui.weak(self.native_blocked.unwrap_or(
+                "System apps go into /etc/nixos/linux-toolbox.nix, which is added to the imports in configuration.nix, and nixos-rebuild applies them.",
+            ));
+        }
         ui.separator();
 
         let needle = self.filter.trim().to_lowercase();
@@ -449,7 +482,7 @@ impl Toolbox {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(id) = &app.flatpak {
-                    let installed = scan.map(|s| s.flatpaks.contains(id));
+                    let presence = Presence::new(scan.map(|s| s.flatpaks.contains(id)));
                     let queued = self.queue.iter().find_map(|t| t.flatpak_action(id));
                     let make = |action| Task::Flatpak {
                         action,
@@ -461,17 +494,27 @@ impl Toolbox {
                         ui,
                         &self.palette,
                         "Flatpak",
-                        installed,
+                        presence,
                         queued,
                         make,
                         Some(launch),
                     );
                 }
-                if let (false, Some(fam)) = (app.native.is_empty(), self.family) {
+                let native_here = !app.native.is_empty() && self.native_blocked.is_none();
+                if let (true, Some(fam)) = (native_here, self.family) {
                     if app.flatpak.is_some() {
                         ui.separator();
                     }
-                    let installed = scan.map(|s| app.native.iter().all(|p| s.native.contains(p)));
+                    // On NixOS `native` holds only what Toolbox added; apps from the
+                    // user's own configuration are recognised by their command.
+                    let ours = scan.map(|s| app.native.iter().all(|p| s.native.contains(p)));
+                    let mut presence = Presence::new(ours);
+                    let command = app.exec.split_whitespace().next().unwrap_or_default();
+                    if presence == Presence::Missing
+                        && scan.is_some_and(|s| s.nix_commands.contains(command))
+                    {
+                        presence = Presence::Theirs;
+                    }
                     let queued = self.queue.iter().find_map(|t| t.native_action(&app.native));
                     let make = |action| Task::Native {
                         action,
@@ -484,7 +527,7 @@ impl Toolbox {
                         ui,
                         &self.palette,
                         fam.manager(),
-                        installed,
+                        presence,
                         queued,
                         make,
                         launch,
@@ -628,7 +671,10 @@ impl Toolbox {
                 "➕ Queue system update"
             };
             if ui
-                .add_enabled(self.family.is_some(), egui::Button::new(label))
+                .add_enabled(
+                    self.family.is_some() && self.native_blocked.is_none(),
+                    egui::Button::new(label),
+                )
                 .clicked()
             {
                 toggle = Some(upgrade);
@@ -868,7 +914,7 @@ fn source_controls(
     ui: &mut Ui,
     palette: &Palette,
     source: &str,
-    installed: Option<bool>,
+    presence: Presence,
     queued: Option<Action>,
     make: impl Fn(Action) -> Task,
     launch: Option<impl FnOnce() -> Vec<String>>,
@@ -889,20 +935,27 @@ fn source_controls(
             out = Some(Ui2::Toggle(make(action)));
         }
     } else {
-        if installed != Some(true) && ui.button("Install").clicked() {
+        if matches!(presence, Presence::Unknown | Presence::Missing)
+            && ui.button("Install").clicked()
+        {
             out = Some(Ui2::Toggle(make(Action::Install)));
         }
-        if installed != Some(false) && ui.button("Remove").clicked() {
+        if matches!(presence, Presence::Unknown | Presence::Installed)
+            && ui.button("Remove").clicked()
+        {
             out = Some(Ui2::Toggle(make(Action::Remove)));
         }
     }
-    if installed == Some(true) {
+    if matches!(presence, Presence::Installed | Presence::Theirs) {
         if let Some(launch) = launch
             && ui.small_button("⏵").on_hover_text("Launch").clicked()
         {
             out = Some(Ui2::Launch(launch()));
         }
-        ui.colored_label(palette.good, "installed");
+        let badge = ui.colored_label(palette.good, "installed");
+        if presence == Presence::Theirs {
+            badge.on_hover_text("Comes from your own NixOS configuration; remove it there");
+        }
     }
     ui.weak(source);
     out

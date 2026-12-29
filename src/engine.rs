@@ -10,11 +10,13 @@ use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, PipeReader, Write};
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::{env, fs, slice, thread};
+
+use crate::nixos;
 
 pub const APP_ID: &str = "linux-toolbox";
 pub const HELPER_FLAG: &str = "--privileged-helper";
@@ -79,6 +81,7 @@ pub enum Family {
     Arch,
     Debian,
     Fedora,
+    NixOS,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,6 +136,7 @@ impl Family {
                 Self::Debian
             }
             "fedora" | "rhel" | "centos" | "nobara" | "ultramarine" => Self::Fedora,
+            "nixos" => Self::NixOS,
             _ => return None,
         })
     }
@@ -142,6 +146,7 @@ impl Family {
             Self::Arch => "Arch Linux family",
             Self::Debian => "Debian / Ubuntu family",
             Self::Fedora => "Fedora family",
+            Self::NixOS => "NixOS",
         }
     }
 
@@ -151,6 +156,7 @@ impl Family {
             Self::Arch => "arch",
             Self::Debian => "debian",
             Self::Fedora => "fedora",
+            Self::NixOS => "nixos",
         }
     }
 
@@ -159,6 +165,7 @@ impl Family {
             Self::Arch => "pacman",
             Self::Debian => "apt",
             Self::Fedora => "dnf",
+            Self::NixOS => "nixpkgs",
         }
     }
 
@@ -172,6 +179,7 @@ impl Family {
             (Self::Debian, PkgOp::Remove) => [&["apt-get", "remove", "-y"][..], &APT_OPTS].concat(),
             (Self::Fedora, PkgOp::Install) => vec!["dnf", "install", "-y"],
             (Self::Fedora, PkgOp::Remove) => vec!["dnf", "remove", "-y"],
+            (Self::NixOS, _) => unreachable!("NixOS packages go through nixos.rs"),
         };
         argv.extend_from_slice(pkgs);
         argv
@@ -185,6 +193,7 @@ impl Family {
                 [&["apt-get", "full-upgrade", "-y"][..], &APT_OPTS].concat(),
             ],
             Self::Fedora => vec![vec!["dnf", "upgrade", "-y", "--refresh"]],
+            Self::NixOS => unreachable!("NixOS updates go through nixos.rs"),
         }
     }
 }
@@ -203,7 +212,7 @@ pub fn has_cmd(name: &str) -> bool {
     env::var_os("PATH").is_some_and(|p| env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from)
 }
 
@@ -362,7 +371,9 @@ fn parse_catalog(text: &str, fam: Option<Family>, warnings: &mut Vec<String>) ->
             label: label.to_owned(),
             native,
             flatpak: (!flatpak.is_empty()).then(|| flatpak.to_owned()),
-            exec: get(c_exec).to_owned(),
+            exec: fam
+                .map(|f| resolve_packages(get(c_exec), f).join(" "))
+                .unwrap_or_default(),
             notes: notes.to_owned(),
         });
     }
@@ -373,7 +384,7 @@ fn parse_catalog(text: &str, fam: Option<Family>, warnings: &mut Vec<String>) ->
 fn strip_distro_prefix(token: &str) -> &str {
     token
         .split_once(':')
-        .filter(|(p, _)| matches!(*p, "arch" | "debian" | "fedora"))
+        .filter(|(p, _)| matches!(*p, "arch" | "debian" | "fedora" | "nixos"))
         .map_or(token, |(_, n)| n)
 }
 
@@ -562,6 +573,8 @@ impl Out {
 #[derive(Default)]
 pub struct SystemScan {
     pub native: HashSet<String>,
+    /// NixOS only: commands the system provides, however they got there.
+    pub nix_commands: HashSet<String>,
     pub flatpaks: HashSet<String>,
     pub flatpak_available: bool,
     pub cursors: Vec<CursorTheme>,
@@ -581,6 +594,11 @@ pub fn spawn_scan(fam: Option<Family>, tx: Sender<Event>, wake: Waker) {
             let flatpaks = flatpaks.join().ok().flatten();
             SystemScan {
                 native: native.join().unwrap_or_default(),
+                nix_commands: if fam == Some(Family::NixOS) {
+                    nixos::commands()
+                } else {
+                    HashSet::new()
+                },
                 flatpak_available: flatpaks.is_some() || has_cmd("flatpak"),
                 flatpaks: flatpaks
                     .map(|s| s.lines().map(str::to_owned).collect())
@@ -614,6 +632,7 @@ fn scan_native(fam: Option<Family>) -> HashSet<String> {
                 .collect()
         })
         .unwrap_or_default(),
+        Some(Family::NixOS) => nixos::managed(),
         None => HashSet::new(),
     }
 }
@@ -699,6 +718,11 @@ impl Runner {
         if flatpak_missing || tasks.iter().any(|t| t.needs_root(scope)) {
             self.out
                 .log("Requesting administrator access (one prompt covers the whole queue)…");
+            if self.opts.family == Some(Family::NixOS)
+                && let Some(hint) = nixos::pkexec_hint()
+            {
+                self.out.log(hint);
+            }
             match Helper::spawn() {
                 Ok(h) => self.helper = Some(h),
                 Err(e) => self
@@ -834,7 +858,7 @@ impl Runner {
     /// Sends one request to the pkexec helper and waits for it to finish.
     fn root(&mut self, verb: &str, args: &[&str]) -> Result<(), String> {
         if self.opts.family.is_none() && matches!(verb, "install" | "remove" | "upgrade") {
-            return Err("unsupported distribution: no pacman, apt or dnf found".into());
+            return Err("unsupported distribution: no pacman, apt, dnf or NixOS found".into());
         }
         let helper = self
             .helper
@@ -976,7 +1000,7 @@ impl Helper {
     }
 }
 
-fn say(line: &str) {
+pub fn say(line: &str) {
     let _ = writeln!(io::stdout(), "{line}");
 }
 
@@ -1036,6 +1060,9 @@ fn helper_request(
         }
     };
     match verb {
+        "install" if fam == Family::NixOS => nixos::install(args),
+        "remove" if fam == Family::NixOS => nixos::remove(args),
+        "upgrade" if fam == Family::NixOS => nixos::upgrade(),
         "install" => {
             refresh_apt(apt_fresh);
             run_root(&fam.package_argv(PkgOp::Install, args))
@@ -1050,8 +1077,12 @@ fn helper_request(
         }
         "flatpak-setup" => {
             if !has_cmd("flatpak") {
-                refresh_apt(apt_fresh);
-                run_root(&fam.package_argv(PkgOp::Install, &["flatpak"]))?;
+                if fam == Family::NixOS {
+                    nixos::enable_flatpak()?;
+                } else {
+                    refresh_apt(apt_fresh);
+                    run_root(&fam.package_argv(PkgOp::Install, &["flatpak"]))?;
+                }
             }
             run_root(&[
                 "flatpak",
@@ -1089,12 +1120,16 @@ fn run_root(argv: &[&str]) -> Result<(), String> {
         .args(&argv[1..])
         .env("DEBIAN_FRONTEND", "noninteractive")
         .stdin(Stdio::null())
-        .status()
-        .map_err(|e| format!("cannot run {}: {e}", argv[0]))?;
+        .status();
+    check_status(argv[0], status)
+}
+
+pub fn check_status(program: &str, status: io::Result<ExitStatus>) -> Result<(), String> {
+    let status = status.map_err(|e| format!("cannot run {program}: {e}"))?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("{} failed ({status})", argv[0]))
+        Err(format!("{program} failed ({status})"))
     }
 }
 
@@ -1691,7 +1726,7 @@ fn set_ini_key(
     write_atomic(path, &out)
 }
 
-fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
+pub fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -1711,6 +1746,9 @@ mod tests {
         assert_eq!(resolve_packages(spec, Family::Arch), ["foo-git"]);
         assert_eq!(resolve_packages(spec, Family::Debian), ["foo"]);
         assert!(resolve_packages(spec, Family::Fedora).is_empty());
+        let spec = "steam nixos:programs.steam";
+        assert_eq!(resolve_packages(spec, Family::Arch), ["steam"]);
+        assert_eq!(resolve_packages(spec, Family::NixOS), ["programs.steam"]);
     }
 
     #[test]
@@ -1938,5 +1976,12 @@ mod tests {
         let apps = parse_catalog(DEFAULT_CSV, Some(Family::Debian), &mut warnings);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(apps.iter().any(|a| a.label == "Firefox"));
+        let telegram = |fam| {
+            let apps = parse_catalog(DEFAULT_CSV, Some(fam), &mut Vec::new());
+            let app = apps.into_iter().find(|a| a.label == "Telegram").unwrap();
+            app.exec
+        };
+        assert_eq!(telegram(Family::Debian), "telegram-desktop");
+        assert_eq!(telegram(Family::NixOS), "Telegram");
     }
 }

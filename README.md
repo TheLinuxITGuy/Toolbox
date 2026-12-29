@@ -111,6 +111,8 @@ With a flake, use the `github:TheLinuxITGuy/Toolbox` input and its `nixosModules
 - Desktops other than GNOME, COSMIC, Cinnamon, Xfce, MATE and Budgie may also need `security.polkit.enablePkexecWrapper = true;` for the password prompt. The module above sets it for you.
 - Steam needs `nixpkgs.config.allowUnfree = true;` in your configuration.
 
+To update, run the install command again. If you use the module, run `sudo nixos-rebuild switch` instead; it fetches the newest Toolbox. With a flake, update the input first.
+
 To uninstall, run `nix-env -e linux-toolbox`, or remove the lines you added. Delete `/etc/nixos/linux-toolbox.nix` and its import only if you also want the apps it lists gone.
 
 ## Use it

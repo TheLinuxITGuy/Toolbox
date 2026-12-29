@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::{env, fs, slice, thread};
 
+use crate::cleanup::{self, Cleanup};
 use crate::nixos;
 
 pub const APP_ID: &str = "linux-toolbox";
@@ -442,6 +443,7 @@ pub enum Task {
     },
     UpgradeSystem,
     UpdateFlatpaks,
+    Clean(Cleanup),
 }
 
 impl Task {
@@ -461,23 +463,29 @@ impl Task {
             Self::Cursor { theme } => format!("Set cursor theme: {theme}"),
             Self::UpgradeSystem => "Update all system packages".into(),
             Self::UpdateFlatpaks => "Update all Flatpaks".into(),
+            Self::Clean(what) => format!("Clean up: {}", what.label()),
         }
     }
 
     pub fn needs_root(&self, scope: FlatpakScope) -> bool {
         match self {
             Self::Native { .. } | Self::UpgradeSystem => true,
-            Self::Flatpak { .. } | Self::UpdateFlatpaks => scope == FlatpakScope::System,
+            Self::Flatpak { .. } | Self::UpdateFlatpaks | Self::Clean(Cleanup::FlatpakRuntimes) => {
+                scope == FlatpakScope::System
+            }
+            Self::Clean(_) => true,
             Self::Cursor { .. } => false,
         }
     }
 
     /// Queue order: system updates run first, then Flatpak updates, then
-    /// everything else in the order the user chose (sorts are stable).
+    /// everything else in the order the user chose (sorts are stable), and
+    /// cleanup last, so it also gets what the run itself leaves behind.
     pub fn run_priority(&self) -> u8 {
         match self {
             Self::UpgradeSystem => 0,
             Self::UpdateFlatpaks => 1,
+            Self::Clean(_) => 3,
             _ => 2,
         }
     }
@@ -545,6 +553,7 @@ pub enum Event {
     Step(usize, StepState),
     Finished { cancelled: bool },
     Scanned(Box<SystemScan>),
+    Cleanup(u64, Vec<cleanup::Item>),
 }
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -855,6 +864,10 @@ impl Runner {
                     ),
                 }
             }
+            Task::Clean(Cleanup::FlatpakRuntimes) if self.opts.scope == FlatpakScope::User => {
+                run_streamed(&cleanup::flatpak_argv(FlatpakScope::User), &self.out)
+            }
+            Task::Clean(what) => self.root(what.verb(), &[]),
             Task::Cursor { theme } => apply_cursor(theme, &self.out),
         }
     }
@@ -1073,6 +1086,9 @@ fn helper_request(
     if takes_args == args.is_empty() {
         return Err(format!("malformed request {verb:?}"));
     }
+    if let Some(what) = Cleanup::from_verb(verb) {
+        return cleanup::run(what, fam);
+    }
     if matches!(verb, "install" | "remove" | "upgrade")
         && fam == Family::Fedora
         && Path::new("/run/ostree-booted").exists()
@@ -1142,7 +1158,7 @@ fn helper_request(
     }
 }
 
-fn run_root(argv: &[&str]) -> Result<(), String> {
+pub fn run_root(argv: &[&str]) -> Result<(), String> {
     say(&format!("# {}", argv.join(" ")));
     let status = Command::new(argv[0])
         .args(&argv[1..])
@@ -1975,6 +1991,7 @@ mod tests {
             app("B"),
             Task::UpgradeSystem,
         ];
+        queue.insert(0, Task::Clean(Cleanup::Logs));
         queue.sort_by_key(Task::run_priority);
         assert_eq!(
             queue,
@@ -1982,7 +1999,8 @@ mod tests {
                 Task::UpgradeSystem,
                 Task::UpdateFlatpaks,
                 app("A"),
-                app("B")
+                app("B"),
+                Task::Clean(Cleanup::Logs),
             ]
         );
     }

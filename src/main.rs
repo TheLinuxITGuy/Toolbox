@@ -1,6 +1,7 @@
 //! The Linux IT Guy Toolbox — the GUI layer (egui/eframe). All system work lives in
 //! `engine`; this file only draws state and turns clicks into queued tasks.
 
+mod cleanup;
 mod engine;
 mod nixos;
 mod theme;
@@ -45,6 +46,7 @@ enum Tab {
     Apps,
     Cursor,
     System,
+    Cleanup,
 }
 
 /// A batch run in progress (or just finished, until dismissed).
@@ -84,12 +86,23 @@ impl Presence {
     }
 }
 
+/// What the Cleanup tab shows.
+#[derive(Default)]
+struct CleanupView {
+    /// Number of the latest scan; results of earlier ones are dropped.
+    id: u64,
+    /// The Flatpak scope that scan is for; `None` asks for a new scan.
+    scope: Option<FlatpakScope>,
+    items: Option<Vec<cleanup::Item>>,
+}
+
 struct Toolbox {
     family: Option<Family>,
     /// Why system packages can't be changed here, if they can't (NixOS).
     native_blocked: Option<&'static str>,
     catalog: Catalog,
     scan: Option<SystemScan>,
+    cleanup: CleanupView,
     cursors: Vec<CursorTheme>,
     queue: Vec<Task>,
     run: Option<RunView>,
@@ -133,6 +146,7 @@ impl Toolbox {
             native_blocked,
             catalog: engine::load_catalog(family),
             scan: None,
+            cleanup: CleanupView::default(),
             cursors: engine::builtin_cursors(),
             queue: Vec::new(),
             run: None,
@@ -171,7 +185,8 @@ impl Toolbox {
         self.push_log(msg);
     }
 
-    fn rescan(&self) {
+    fn rescan(&mut self) {
+        self.cleanup.scope = None;
         engine::spawn_scan(self.family, self.tx.clone(), self.wake.clone());
     }
 
@@ -219,6 +234,10 @@ impl Toolbox {
                     self.cursor_icons.clear();
                     self.scan = Some(scan);
                 }
+                Event::Cleanup(id, items) if id == self.cleanup.id => {
+                    self.cleanup.items = Some(items);
+                }
+                Event::Cleanup(..) => {}
             }
         }
     }
@@ -376,6 +395,7 @@ impl Toolbox {
             ui.selectable_value(&mut self.tab, Tab::Apps, "📦 Apps");
             ui.selectable_value(&mut self.tab, Tab::Cursor, "🖱 Cursor");
             ui.selectable_value(&mut self.tab, Tab::System, "⚙ System");
+            ui.selectable_value(&mut self.tab, Tab::Cleanup, "🗑 Cleanup");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .button("⟳ Rescan")
@@ -694,6 +714,63 @@ impl Toolbox {
         }
     }
 
+    fn cleanup_tab(&mut self, ui: &mut Ui) {
+        // Scanned when the tab is opened, not at startup: it can take a while.
+        if self.cleanup.scope != Some(self.scope) && !self.running() {
+            self.cleanup.id += 1;
+            self.cleanup.scope = Some(self.scope);
+            self.cleanup.items = None;
+            cleanup::spawn_scan(
+                self.cleanup.id,
+                self.family,
+                self.scope,
+                self.tx.clone(),
+                self.wake.clone(),
+            );
+        }
+        ui.heading("Cleanup");
+        ui.weak("Pick what to clear. Nothing is deleted until you run the queue, and your apps and personal files are never touched.");
+        ui.separator();
+        let Some(items) = &self.cleanup.items else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking how much space can be freed…");
+            });
+            return;
+        };
+        let mut toggle = None;
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for item in items {
+                let task = Task::Clean(item.kind);
+                let queued = self.queue.contains(&task);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(item.kind.label()).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let button = if queued {
+                            egui::Button::new(RichText::new("✔ Queued").color(self.palette.text))
+                                .fill(ui.visuals().selection.bg_fill)
+                        } else {
+                            egui::Button::new("➕ Add to queue")
+                        };
+                        if ui.add_enabled(queued || !item.is_clean(), button).clicked() {
+                            toggle = Some(task);
+                        }
+                        match item.bytes {
+                            Some(0) => ui.colored_label(self.palette.good, "clean"),
+                            Some(bytes) => ui.strong(format!("about {}", cleanup::human(bytes))),
+                            None => ui.weak("size unknown"),
+                        };
+                    });
+                });
+                ui.add(egui::Label::new(RichText::new(&item.detail).weak()).wrap());
+                ui.add_space(8.0);
+            }
+        });
+        if let Some(t) = toggle {
+            self.toggle(t);
+        }
+    }
+
     fn queue_panel(&mut self, ui: &mut Ui) {
         if self.run.is_some() {
             return self.run_panel(ui);
@@ -729,6 +806,9 @@ impl Toolbox {
             if self.queue.iter().any(|t| t.run_priority() < 2) {
                 ui.small("System and Flatpak updates always run first.");
             }
+            if self.queue.iter().any(|t| matches!(t, Task::Clean(_))) {
+                ui.small("Cleanup always runs last.");
+            }
             ui.separator();
             if self.queue.is_empty() {
                 ui.weak("Nothing queued yet. Pick apps, a cursor theme or system updates, then run them all in one go.");
@@ -744,7 +824,7 @@ impl Toolbox {
                             if ui.small_button("✖").on_hover_text("Remove").clicked() {
                                 op = Some((i, 0));
                             }
-                            // Moves never cross the updates-first boundary.
+                            // Moves never cross the updates-first and cleanup-last boundaries.
                             let same = |j: usize| self.queue[j].run_priority() == task.run_priority();
                             let down = i + 1 < len && same(i + 1);
                             let up = i > 0 && same(i - 1);
@@ -984,6 +1064,7 @@ impl eframe::App for Toolbox {
             Tab::Apps => self.apps_tab(ui),
             Tab::Cursor => self.cursor_tab(ui),
             Tab::System => self.system_tab(ui),
+            Tab::Cleanup => self.cleanup_tab(ui),
         });
     }
 }

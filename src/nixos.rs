@@ -8,6 +8,7 @@
 //! `pkexec` helper; the UI only reads.
 
 use std::collections::{BTreeSet, HashSet};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -335,6 +336,174 @@ fn replace(path: &Path, text: &str) -> io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Cleanup: old generations and the Nix store
+// ---------------------------------------------------------------------------
+
+const PROFILE: &str = "/nix/var/nix/profiles/system";
+/// How many of the newest generations are always kept to roll back to.
+const KEEP: usize = 5;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Generation {
+    number: u64,
+    /// The `system-N-link` itself.
+    link: PathBuf,
+    /// The system in the Nix store it points to.
+    system: PathBuf,
+}
+
+/// Generations that can go: not among the newest, not running, not booted, and
+/// not the default for the next boot.
+fn removable_generations() -> Vec<Generation> {
+    let in_use: Vec<PathBuf> = [PROFILE, "/run/current-system", "/run/booted-system"]
+        .iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
+    removable(generations(Path::new(PROFILE)), &in_use)
+}
+
+fn generations(profile: &Path) -> Vec<Generation> {
+    let (Some(dir), Some(name)) = (profile.parent(), profile.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}-", name.to_string_lossy());
+    let mut all: Vec<Generation> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let number = name.strip_prefix(&prefix)?.strip_suffix("-link")?;
+            Some(Generation {
+                number: number.parse().ok()?,
+                system: fs::read_link(entry.path()).ok()?,
+                link: entry.path(),
+            })
+        })
+        .collect();
+    all.sort_by_key(|g| g.number);
+    all
+}
+
+fn removable(mut all: Vec<Generation>, in_use: &[PathBuf]) -> Vec<Generation> {
+    all.truncate(all.len().saturating_sub(KEEP));
+    all.retain(|g| !in_use.contains(&g.system));
+    all
+}
+
+/// Space that only old generations take up, and which ones they are.
+pub fn old_generations() -> (Option<u64>, String) {
+    let old = removable_generations();
+    let (Some(first), Some(last)) = (old.first(), old.last()) else {
+        let detail = format!("Nothing to delete. The newest {KEEP} are kept to roll back to.");
+        return (Some(0), detail);
+    };
+    let which = if first.number == last.number {
+        format!("Deletes generation {}", first.number)
+    } else {
+        format!(
+            "Deletes {} generations between {} and {}",
+            old.len(),
+            first.number,
+            last.number
+        )
+    };
+    let detail = format!(
+        "{which}. The newest {KEEP} and the running one stay, so you can still roll back. Also clears unused Nix packages."
+    );
+    (only_used_by(&old), detail)
+}
+
+fn only_used_by(old: &[Generation]) -> Option<u64> {
+    let roots = capture(&["nix-store", "--gc", "--print-roots"])?;
+    let kept: BTreeSet<&str> = roots
+        .lines()
+        .filter_map(|l| l.rsplit_once(" -> "))
+        .filter(|(root, _)| {
+            let root = Path::new(root.trim_matches('"'));
+            !old.iter().any(|g| g.link == root)
+        })
+        .map(|(_, path)| path)
+        .collect();
+    let old: BTreeSet<&str> = old.iter().filter_map(|g| g.system.to_str()).collect();
+    let kept = nix_store(&["--query", "--requisites"], kept)?;
+    let old = nix_store(&["--query", "--requisites"], old)?;
+    let kept: HashSet<&str> = kept.lines().collect();
+    store_size(old.lines().filter(|p| !kept.contains(p)))
+}
+
+/// Space taken up by store paths that nothing refers to.
+pub fn unused_packages() -> (Option<u64>, String) {
+    let dead = capture(&["nix-store", "--gc", "--print-dead"]);
+    let bytes = dead.and_then(|dead| {
+        let dead: BTreeSet<&str> = dead.lines().filter(|l| l.starts_with('/')).collect();
+        // Interrupted builds leave paths behind that Nix has no size for.
+        let check = ["--check-validity", "--print-invalid"];
+        let invalid = nix_store(&check, dead.clone())?;
+        let invalid: HashSet<&str> = invalid.lines().collect();
+        store_size(dead.into_iter().filter(|p| !invalid.contains(p)))
+    });
+    let detail = "Left behind by updates and removed apps. No generation or profile uses them.";
+    (bytes, detail.into())
+}
+
+fn store_size<'a>(paths: impl Iterator<Item = &'a str>) -> Option<u64> {
+    let paths: BTreeSet<&str> = paths.collect();
+    if paths.is_empty() {
+        return Some(0);
+    }
+    let sizes = nix_store(&["--query", "--size"], paths)?;
+    sizes.lines().map(|l| l.trim().parse::<u64>().ok()).sum()
+}
+
+/// Asks `nix-store`, split up so the command line never gets too long.
+fn nix_store(question: &[&str], paths: BTreeSet<&str>) -> Option<String> {
+    let paths: Vec<&str> = paths.into_iter().collect();
+    paths
+        .chunks(5000)
+        .map(|chunk| capture(&[&["nix-store"], question, chunk].concat()))
+        .collect()
+}
+
+/// Run by the privileged helper.
+pub fn delete_old_generations() -> Result<(), String> {
+    let old = removable_generations();
+    if old.is_empty() {
+        say("There are no old generations to delete.");
+        return Ok(());
+    }
+    let base = ["nix-env", "--profile", PROFILE, "--delete-generations"];
+    let numbers: Vec<String> = old.iter().map(|g| g.number.to_string()).collect();
+    let numbers: Vec<&str> = numbers.iter().map(String::as_str).collect();
+    // Before anything leaves the store: the boot menu must not offer a
+    // generation whose files are gone.
+    let switch = format!("{PROFILE}/bin/switch-to-configuration");
+    let deleted =
+        run(&[&base[..], &numbers].concat(), None).and_then(|()| run(&[&switch, "boot"], None));
+    if let Err(e) = deleted {
+        restore(&old).map_err(|io| format!("{e}; restoring the generations failed too: {io}"))?;
+        return Err(format!("no generation was deleted: {e}"));
+    }
+    collect_garbage()
+}
+
+/// Puts back generations whose files are all still in the store.
+fn restore(old: &[Generation]) -> io::Result<()> {
+    for g in old {
+        match symlink(&g.system, &g.link) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Run by the privileged helper.
+pub fn collect_garbage() -> Result<(), String> {
+    run(&["nix-collect-garbage"], None)
+}
+
+// ---------------------------------------------------------------------------
 // The module Toolbox writes
 // ---------------------------------------------------------------------------
 
@@ -620,6 +789,35 @@ in
         assert_eq!(parse(&text), Some(set));
         assert_eq!(parse(&render(&Names::new())), Some(Names::new()));
         assert_eq!(parse(&text.replace("pkgs.vlc", "pkgs.vlc # mine")), None);
+    }
+
+    #[test]
+    fn generations_in_use_are_kept() {
+        let dir = config_dir("generations");
+        for n in 1..=12 {
+            let link = dir.join(format!("system-{n}-link"));
+            symlink(format!("/nix/store/{n}"), link).unwrap();
+        }
+        symlink("system-12-link", dir.join("system")).unwrap();
+        symlink("/nix/store/x", dir.join("system-profiles")).unwrap();
+        let numbers = |in_use: &[&str]| -> Vec<u64> {
+            let in_use: Vec<PathBuf> = in_use.iter().map(PathBuf::from).collect();
+            removable(generations(&dir.join("system")), &in_use)
+                .iter()
+                .map(|g| g.number)
+                .collect()
+        };
+        assert_eq!(numbers(&["/nix/store/12"]), [1, 2, 3, 4, 5, 6, 7]);
+        // Rolled back to 3 and booted from 1.
+        assert_eq!(numbers(&["/nix/store/3", "/nix/store/1"]), [2, 4, 5, 6, 7]);
+        let all = generations(&dir.join("system"));
+        for g in &all[..8] {
+            fs::remove_file(&g.link).unwrap();
+        }
+        assert!(numbers(&[]).is_empty());
+        restore(&all).unwrap();
+        assert_eq!(generations(&dir.join("system")), all);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

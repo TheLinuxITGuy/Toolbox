@@ -22,6 +22,7 @@ A fast Rust desktop app for installing or removing apps, changing your mouse cur
 - **Installed-state detection** runs on a background thread at startup and after each run, using `pacman -Qq`, `dpkg-query` or `rpm -qa` (on NixOS, Toolbox's own module and the commands on your system), plus `flatpak list`. Each row shows only the actions that make sense, and installed apps get a ⏵ Launch button.
 - **User-editable app list** (`apps_config.csv`), with *Edit* and *Reload* buttons in the Apps tab.
 - **Cursor themes.** Bibata Modern Classic, Bibata Modern Ice and KDE's Breeze are built in, and every cursor theme already on the system is listed too. Breeze ships with Toolbox, so it installs offline. You can queue a theme or apply it immediately.
+- **Cleanup.** The Cleanup tab shows how much space you can get back from package downloads, unused Flatpak runtimes, logs older than 14 days and, on NixOS, old generations and unused packages. Nothing is picked for you, and nothing is deleted until you run the queue. Cleanup always runs last. Your apps and personal files are never touched.
 - **Color themes.** Pick from nine in the 🎨 Colors menu, and set how vivid they are. *Match system* follows your Omarchy theme and changes with it; on other desktops it is Dark. Your choice is saved in `~/.config/linux-toolbox/settings.conf`.
 
 ## Omarchy themes
@@ -103,6 +104,8 @@ programs.linux-toolbox.enable = true;
 With a flake, use the `github:TheLinuxITGuy/Toolbox` input and its `nixosModules.default`.
 
 **How apps are installed.** Toolbox keeps the system apps you pick in `/etc/nixos/linux-toolbox.nix` and runs `nixos-rebuild`. The first time, it adds `./linux-toolbox.nix` to the `imports` in your `configuration.nix` and saves the original as `configuration.nix.before-toolbox`. Each change is built before it is switched to; if the build fails, your files are put back as they were. *Update system* updates the channel and rebuilds, and goes back to the old channel if the new one doesn't build. Flatpak is switched on the first time you need it; log out and back in after that to see Flatpak apps in your menu.
+
+**Cleanup.** Every change adds a generation you can roll back to, and NixOS keeps them all. The Cleanup tab deletes the older ones, but always keeps the newest 5, the running one and the one you booted.
 
 **Limits**
 

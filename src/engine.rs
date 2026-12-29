@@ -638,7 +638,7 @@ fn scan_native(fam: Option<Family>) -> HashSet<String> {
 }
 
 /// Runs a command and returns stdout on success.
-fn capture(argv: &[&str]) -> Option<String> {
+pub fn capture(argv: &[&str]) -> Option<String> {
     let out = Command::new(argv[0])
         .args(&argv[1..])
         .stdin(Stdio::null())
@@ -650,7 +650,7 @@ fn capture(argv: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn run_quiet(argv: &[&str]) -> bool {
+pub fn run_quiet(argv: &[&str]) -> bool {
     Command::new(argv[0])
         .args(&argv[1..])
         .stdin(Stdio::null())
@@ -723,6 +723,9 @@ pub fn spawn_run(
         if let Some(helper) = runner.helper.take() {
             helper.close();
         }
+        if runner.opts.family == Some(Family::NixOS) && nixos::revive_password_prompt() {
+            out.log("Restarted COSMIC's password prompt, which the rebuild had disconnected.");
+        }
         out.send(Event::Finished { cancelled });
     });
 }
@@ -741,10 +744,12 @@ impl Runner {
         if flatpak_missing || tasks.iter().any(|t| t.needs_root(scope)) {
             self.out
                 .log("Requesting administrator access (one prompt covers the whole queue)…");
-            if self.opts.family == Some(Family::NixOS)
-                && let Some(hint) = nixos::pkexec_hint()
-            {
-                self.out.log(hint);
+            if self.opts.family == Some(Family::NixOS) {
+                if let Some(hint) = nixos::pkexec_hint() {
+                    self.out.log(hint);
+                }
+                // For a rebuild that was done outside Toolbox.
+                nixos::revive_password_prompt();
             }
             match Helper::spawn() {
                 Ok(h) => self.helper = Some(h),

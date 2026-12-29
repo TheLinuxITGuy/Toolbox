@@ -10,9 +10,10 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::{env, fs, io};
+use std::time::Duration;
+use std::{env, fs, io, thread};
 
-use crate::engine::{check_status, home, say, write_atomic};
+use crate::engine::{capture, check_status, home, run_quiet, say, write_atomic};
 
 const CONFIG_DIR: &str = "/etc/nixos";
 const MODULE: &str = "linux-toolbox.nix";
@@ -64,6 +65,49 @@ pub fn pkexec_hint() -> Option<&'static str> {
     (!Path::new("/run/wrappers/bin/pkexec").exists()).then_some(
         "⚠ pkexec isn't set up on this system. Add `security.polkit.enable = true;` and `security.polkit.enablePkexecWrapper = true;` to configuration.nix, run `sudo nixos-rebuild switch` and try again.",
     )
+}
+
+/// COSMIC's password prompt registers with polkit only when it starts, but a
+/// rebuild that changes the installed packages restarts polkit. From then on no
+/// app can ask for a password until the next login. Restarts the prompt if it is
+/// older than polkit (cosmic-session starts it again) and waits until it is back.
+/// Returns whether that was needed.
+pub fn revive_password_prompt() -> bool {
+    const PROMPT: [&str; 2] = ["--user", "cosmic-osd.scope"];
+    let Some(prompt) = started(&PROMPT) else {
+        return false; // not COSMIC
+    };
+    if started(&["polkit.service"]).is_none_or(|polkit| polkit < prompt) {
+        return false;
+    }
+    if !run_quiet(&["systemctl", "--user", "kill", "cosmic-osd.scope"]) {
+        return false;
+    }
+    for _ in 0..50 {
+        thread::sleep(Duration::from_millis(100));
+        if started(&PROMPT).is_some_and(|new| new > prompt) {
+            // It is running, but needs a moment to register.
+            thread::sleep(Duration::from_secs(1));
+            break;
+        }
+    }
+    true
+}
+
+/// When a running systemd unit was started, in microseconds since boot.
+fn started(unit: &[&str]) -> Option<u64> {
+    let show = [
+        "systemctl",
+        "show",
+        "--value",
+        "-p",
+        "ActiveEnterTimestampMonotonic",
+    ];
+    capture(&[&show[..], unit].concat())?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|t| *t > 0)
 }
 
 /// Packages and modules that Toolbox added, which it can therefore remove.
@@ -548,6 +592,13 @@ in
             set.insert(name.into());
             Ok(())
         }
+    }
+
+    #[test]
+    #[ignore = "needs a COSMIC session where polkit was restarted"]
+    fn password_prompt_is_revived() {
+        assert!(revive_password_prompt());
+        assert!(!revive_password_prompt());
     }
 
     #[test]

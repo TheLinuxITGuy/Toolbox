@@ -8,6 +8,8 @@ pub struct SystemScan {
     /// NixOS only: commands the system provides, however they got there.
     nix_commands: Vec<str> = []
     flatpaks: Vec<str> = []
+    /// The Zen program from its own install script.
+    zen: Option<str> = .None
     flatpak_available: bool = false
     cursors: Vec<CursorTheme> = []
     current_cursor: Option<str> = .None
@@ -26,6 +28,7 @@ pub fn scan_main(fam: Option<Family>) -> u8 needs { Host } {
         nix_commands: if fam == .Some(.NixOS) { nixos_commands() } else { [] }
         flatpak_available: flatpaks is .Some(_) || has_cmd("flatpak")
         flatpaks: (flatpaks ?? "").lines()
+        zen: zen_program()
         cursors: discover_cursors()
         current_cursor: current_cursor_theme()
         session_cursor: std.sys.Env.var_non_empty("XCURSOR_THEME")

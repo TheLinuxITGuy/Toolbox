@@ -97,6 +97,21 @@ jobs:
           grep -q 'TOOLBOX-STEP-DONE ok' /tmp/brave.log
           command -v brave-origin
 
+      - name: Install and remove Zen with its own script
+        run: |
+          zen() {
+            printf '%s\ngo\n' "{\"tasks\":[{\"Zen\":{\"action\":\"$1\"}}],\"family\":null,\"scope\":\"System\"}" |
+              sudo -H -u tester /usr/local/bin/linux-toolbox --run | tee /tmp/zen.log
+            grep -q '"Done"' /tmp/zen.log
+          }
+          zen Install
+          test -x /home/tester/.tarball-installations/zen/zen
+          test -f /home/tester/.local/share/applications/zen.desktop
+          zen Remove
+          test ! -e /home/tester/.tarball-installations/zen
+          test ! -e /home/tester/.local/bin/zen
+          test ! -e /home/tester/.local/share/applications/zen.desktop
+
   nix:
     name: nix build
     runs-on: ubuntu-latest

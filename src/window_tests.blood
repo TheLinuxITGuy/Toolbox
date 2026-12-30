@@ -3,7 +3,7 @@ namespace toolbox
 fn sample() -> App {
     let warnings: Vec<str> = []
     let a = App { family: .Some(.Debian) }
-    a.apps = parse_catalog("Browsers,Firefox,firefox,,firefox,The fox\nBrowsers,Brave,,com.brave.Browser,,\nMedia,VLC,vlc,,vlc,\n", .Some(.Debian), mut warnings)
+    a.apps = parse_catalog("Browsers,Firefox,firefox,,firefox,The fox\nBrowsers,Brave,,com.brave.Browser,,\nBrowsers,Zen,,app.zen_browser.zen,,\nMedia,VLC,vlc,,vlc,\n", .Some(.Debian), mut warnings)
     a.scan = .Some(SystemScan { native: ["vlc"], flatpak_available: true })
     a
 }
@@ -126,4 +126,18 @@ test "every tab, menu and run state can be drawn" {
     a.heard(.Step { index: 0, state: .Failed { why: "no" } })
     let scene = drawn(a)
     assert scene.rect_of(main.child("queue").child("stop")) is .Some(_)
+}
+
+test "Zen's own script is offered next to the Flatpak" {
+    let a = sample()
+    assert a.zen_presence() == .Missing
+    a.toggle(.Zen { action: .Install })
+    assert !a.needs_root()
+    a.toggle(.Zen { action: .Remove })
+    assert a.queue == [Task.Zen { action: .Remove }]
+    a.scan = .Some(SystemScan { zen: .Some("/home/x/.tarball-installations/zen/zen") })
+    assert a.zen_presence() == .Installed
+    let text = std.json.encode(RunRequest { tasks: a.queue.clone(), family: a.family, scope: .System })
+    // CI sends lines like this one to the program.
+    assert text == "{\"tasks\":[{\"Zen\":{\"action\":\"Remove\"}}],\"family\":\"Debian\",\"scope\":\"System\"}"
 }

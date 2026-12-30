@@ -165,6 +165,7 @@ fn Runner.exec(mut r: Runner, mut helper: Vec<Helper>, group: [Task]) needs { Ho
                 r.root(mut helper, what.verb(), [])?
             }
         }
+        .Zen { action } => if action is .Install { zen_install()? } else { zen_remove()? }
         .Cursor { theme } => apply_cursor(theme)?
     }
 }

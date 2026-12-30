@@ -347,6 +347,12 @@ pub fn App.flatpak_presence(a: App, id: str) -> Presence {
     if scan.flatpaks.contains(id) { .Installed } else { .Missing }
 }
 
+/// Zen from its own install script.
+pub fn App.zen_presence(a: App) -> Presence {
+    let .Some(scan) = a.scan else { return .Unknown }
+    if scan.zen is .Some(_) { .Installed } else { .Missing }
+}
+
 pub fn App.native_presence(a: App, app: AppEntry) -> Presence {
     let .Some(scan) = a.scan else { return .Unknown }
     if app.native.all({ p => scan.native.contains(p) }) { return .Installed }

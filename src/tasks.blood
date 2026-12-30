@@ -15,6 +15,8 @@ pub fn FlatpakScope.flag(s: FlatpakScope) -> str { if s is .System { "--system" 
 pub enum Task {
     Native { action: Action, label: str, packages: Vec<str> }
     Flatpak { action: Action, label: str, id: str }
+    /// Zen from its own install script.
+    Zen { action: Action }
     Cursor { theme: str }
     UpgradeSystem
     UpdateFlatpaks
@@ -25,6 +27,7 @@ pub fn Task.title(t: Task) -> str {
     match t {
         .Native { action, label, .. } => "${action.verb()} $label (system package)"
         .Flatpak { action, label, .. } => "${action.verb()} $label (Flatpak)"
+        .Zen { action } => "${action.verb()} Zen (own script)"
         .Cursor { theme } => "Set cursor theme: $theme"
         .UpgradeSystem => "Update all system packages"
         .UpdateFlatpaks => "Update all Flatpaks"
@@ -37,7 +40,7 @@ pub fn Task.needs_root(t: Task, scope: FlatpakScope) -> bool {
         .Native { .. } | .UpgradeSystem => true
         .Flatpak { .. } | .UpdateFlatpaks => scope is .System
         .Clean { what } => scope is .System || what != .FlatpakRuntimes
-        .Cursor { .. } => false
+        .Zen { .. } | .Cursor { .. } => false
     }
 }
 
@@ -64,7 +67,7 @@ pub fn Task.conflicts(a: Task, b: Task) -> bool {
     match (a, b) {
         (.Native { packages: x, .. }, .Native { packages: y, .. }) => x == y
         (.Flatpak { id: x, .. }, .Flatpak { id: y, .. }) => x == y
-        (.Cursor { .. }, .Cursor { .. }) => true
+        (.Zen { .. }, .Zen { .. }) | (.Cursor { .. }, .Cursor { .. }) => true
         _ => a == b
     }
 }

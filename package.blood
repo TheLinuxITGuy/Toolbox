@@ -2,7 +2,7 @@
 /// them in one batch.
 Package {
     name: "toolbox"
-    version: "2.0.0"
+    version: "1.7.0"
     toolchain: "0.0.26"
     src: "src"
     entry: "toolbox.main"

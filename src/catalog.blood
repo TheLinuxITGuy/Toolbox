@@ -19,7 +19,7 @@ pub fn AppEntry.matches(a: AppEntry, needle: str) -> bool {
     needle.is_empty() || a.haystack.contains(needle)
 }
 
-/// A note from the list that shipped with Toolbox 1. It is in many people's own copy of the list
+/// A note from the list that shipped up to Toolbox 1.6. It is in many people's own copy of the list
 /// and no longer true, so it isn't shown.
 const OLD_BRAVE_NOTE: str = "Light privacy-focused browser (needs Brave's repo)"
 

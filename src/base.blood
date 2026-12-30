@@ -101,6 +101,11 @@ pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
 /// Whether anything is at `path`; a symlink to nothing doesn't count.
 pub fn exists(path: str) -> bool needs { std.sys.Fs } { target(path) is .Some(_) }
 
+/// Where `path` leads once every symlink is followed.
+pub fn resolved(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
 /// Whether `path` itself is taken, even by a broken symlink.
 pub fn taken(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
@@ -169,8 +174,7 @@ pub fn data_dirs() -> Vec<str> needs { std.sys.Env } {
 pub fn shipped_file(name: str, source: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let dirs = [data_home()].to_vec()
     dirs.append_move(data_dirs())
-    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
-    let bin = parent(exe) ?? "/"
+    let bin = try { parent(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None } ?? "/"
     dirs.push(join(parent(bin) ?? "/", "share"))
     for dir in dirs {
         let path = join(join(dir, APP_ID), name)

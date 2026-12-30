@@ -1,5 +1,6 @@
-# Rust build output
-/target/
+# Build output and the downloaded compiler
+/build/
+/.toolchain/
 
 # Nix build output
 /result

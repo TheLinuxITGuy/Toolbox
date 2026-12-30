@@ -21,6 +21,8 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/TheLinuxITGuy/Toolbox.git"
+FEDORA_PACKAGES=(clang lld wayland-devel libxkbcommon-devel libxcb-devel freetype-devel
+    harfbuzz-devel fontconfig-devel vulkan-loader mesa-vulkan-drivers)
 
 if [[ -t 1 ]]; then
     BOLD=$'\e[1m' BLUE=$'\e[34m' RED=$'\e[31m' RESET=$'\e[0m'
@@ -62,23 +64,37 @@ detect_distro() {
 install_build_tools() {
     case $1 in
         arch)
-            sudo pacman -S --needed --noconfirm git base-devel rust polkit curl xz </dev/null
+            local pkgs=(git base-devel clang lld wayland libxkbcommon libxcb freetype2 harfbuzz fontconfig vulkan-icd-loader polkit curl unzip xz)
+            # Without any Vulkan driver the window can't be drawn; this one works on every computer.
+            compgen -G '/usr/share/vulkan/icd.d/*.json' >/dev/null || pkgs+=(vulkan-swrast)
+            sudo pacman -S --needed --noconfirm "${pkgs[@]}" </dev/null
             ;;
         debian)
             sudo apt-get update </dev/null
             # pkexec has its own package since Debian 12 and Ubuntu 23.04;
             # older releases ship it in policykit-1.
-            local pkexec_pkg=pkexec
+            local pkexec_pkg=pkexec clang_version="" version
             apt-cache show pkexec >/dev/null 2>&1 || pkexec_pkg=policykit-1
-            sudo apt-get install -y git build-essential curl xz-utils "$pkexec_pkg" </dev/null
+            for version in 19 20 21 22; do
+                if apt-cache show "clang-$version" >/dev/null 2>&1; then
+                    clang_version=$version
+                    break
+                fi
+            done
+            [[ -n $clang_version ]] ||
+                die "Toolbox needs Clang 19 or newer, which this release doesn't have. Debian 12, Ubuntu 24.04 and Mint 22 or newer do."
+            sudo apt-get install -y git build-essential "clang-$clang_version" "lld-$clang_version" \
+                libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+                libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+                libvulkan1 mesa-vulkan-drivers curl unzip xz-utils "$pkexec_pkg" </dev/null
             ;;
         fedora)
-            sudo dnf install -y git rust cargo gcc make polkit curl xz </dev/null
+            sudo dnf install -y git gcc make "${FEDORA_PACKAGES[@]}" polkit curl unzip xz </dev/null
             ;;
         silverblue)
-            local missing=() tool
-            for tool in git gcc make curl; do
-                command -v "$tool" >/dev/null || missing+=("$tool")
+            local missing=() package
+            for package in git gcc make curl unzip "${FEDORA_PACKAGES[@]}"; do
+                rpm -q --whatprovides "$package" >/dev/null 2>&1 || missing+=("$package")
             done
             if ((${#missing[@]})); then
                 sudo rpm-ostree install -y --idempotent --apply-live "${missing[@]}" </dev/null ||
@@ -103,35 +119,6 @@ get_source() {
     else
         git clone -b "$branch" "$REPO_URL" "$dir"
     fi
-}
-
-# True when cargo is at least version $1 (for example 1.92).
-cargo_at_least() {
-    local want=$1 have
-    command -v cargo >/dev/null || return 1
-    have=$(cargo --version 2>/dev/null | awk '{print $2}')
-    [[ -n $have ]] || return 1
-    # sort -V puts the smaller version first.
-    [[ $(printf '%s\n%s\n' "$want" "$have" | sort -V | head -n1) == "$want" ]]
-}
-
-# Makes sure a new enough Rust is on PATH, using rustup when the distro's
-# Rust is missing or too old.
-ensure_rust() {
-    local want=$1
-    # shellcheck disable=SC1091
-    [[ -r $HOME/.cargo/env ]] && . "$HOME/.cargo/env"
-    cargo_at_least "$want" && return
-
-    if command -v rustup >/dev/null; then
-        rustup update stable </dev/null
-    else
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-            sh -s -- -y --profile minimal
-        # shellcheck disable=SC1091
-        . "$HOME/.cargo/env"
-    fi
-    cargo_at_least "$want" || die "Toolbox needs Rust $want or newer, but cargo is still older."
 }
 
 # Builds Toolbox with Nix into the user's own profile. Needs no root and leaves
@@ -183,12 +170,7 @@ main() {
     step "Downloading Toolbox into $dir"
     get_source "$dir" "$branch"
 
-    local want_rust
-    want_rust=$(sed -n 's/^rust-version *= *"\([0-9.]*\)".*/\1/p' "$dir/Cargo.toml")
-    step "Checking for Rust ${want_rust:-}"
-    ensure_rust "${want_rust:-1.0}"
-
-    step "Building Toolbox (the first build takes a few minutes)"
+    step "Building Toolbox (the first build also downloads the Blood compiler, about 80 MB)"
     make -C "$dir"
 
     step "Installing Toolbox"

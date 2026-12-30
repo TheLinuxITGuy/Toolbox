@@ -59,6 +59,7 @@ pub fn run_main() -> u8 needs { Host } {
     0
 }
 
+@derive(Copy)
 struct Runner {
     family: Option<Family>
     scope: FlatpakScope

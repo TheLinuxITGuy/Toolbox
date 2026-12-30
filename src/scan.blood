@@ -35,8 +35,8 @@ pub fn scan_main(fam: Option<Family>) -> u8 needs { Host } {
 }
 
 fn scan_native(fam: Option<Family>) -> Vec<str> needs { Host } {
-    let .Some(fam) = fam else { return [] }
-    match fam {
+    let .Some(family) = fam else { return [] }
+    match family {
         .Arch => (capture(["pacman", "-Qq"]) ?? "").lines()
         .Fedora => (capture(["rpm", "-qa", "--qf", "%{NAME}\n"]) ?? "").lines()
         .Debian => {

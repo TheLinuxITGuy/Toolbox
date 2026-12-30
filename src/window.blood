@@ -1,0 +1,226 @@
+/// The window and the background processes behind it. The window's own thread never waits for the
+/// system: it looks at what the processes wrote, many times a second while there are any.
+namespace toolbox
+
+const TICK_MS: i64 = 60
+/// How often the Omarchy theme is checked for changes.
+const THEME_SECONDS: i64 = 2
+
+@derive(Copy, Eq)
+enum JobKind { Scan, Cleanup, Run }
+
+/// A background process and what it wrote so far.
+linear struct Job {
+    kind: JobKind
+    child: std.sys.IoChild
+    buf: std.bytes.Bytes
+}
+
+fn Job.start(kind: JobKind, args: Vec<str>) -> Job needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = []
+    argv.push(std.sys.Process.self_path()?)
+    argv.append_cloned(args)
+    let how = std.sys.SpawnOptions { stdin: .Pipe, ..streams(.Capture, .Null) }
+    let child = std.sys.spawn_io((Run { argv }).command(), how)?
+    Job { kind, child: move child, buf: std.bytes.Bytes.new() }
+}
+
+/// Takes in what the process wrote without waiting for more. Returns whether it is still there.
+fn Job.poll(mut j: Job, mut a: App) -> bool {
+    loop {
+        // An empty answer means the process closed its output; running out of time means that it
+        // has nothing to say yet.
+        let more = try { j.child.read_stdout_within(mut j.buf, 0)? } catch {
+            std.sys.IoError { kind, .. } => { return kind is .TimedOut }
+        }
+        if more == 0 { return false }
+        loop {
+            let all = j.buf.view_of()
+            let end = if all.find_index({ b => b == '\n' }) is .Some(at) { at } else { break }
+            let line = std.text.from_utf8_lossy(j.buf.view_range(0, end))
+            j.buf.consume(end + 1)
+            let event = try { std.json.decode<Event>(line)? } catch {
+                std.json.Bad { .. } => {
+                    a.say(line)
+                    continue
+                }
+            }
+            a.heard(event)
+            // The run asks before each step.
+            if event is .Ready {
+                let answer = if a.stopping { STOP } else { GO }
+                let _ = try j.child.write_all("$answer\n")
+            }
+        }
+    }
+}
+
+/// Lets go of a process. A run gets to finish its current step, because stopping a package manager
+/// halfway is worse than letting it end; it sees that its input is closed and stops after that.
+fn Job.close(move j: Job) needs { std.sys.Process } {
+    let Job { kind, child, buf: _ } = move j
+    if kind is .Run {
+        std.sys.IoChild.close_stdin(mut child)
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => ()
+            .Err(e) => {
+                let std.sys.IoDetachError { child, .. } = move e
+                std.sys.IoChild.abort(move child)
+            }
+        }
+    } else {
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+/// Takes the jobs of one kind off the list and lets go of them.
+fn drop_jobs(mut jobs: Vec<Job>, kind: JobKind) needs { std.sys.Process } {
+    let i: u64 = 0
+    while i < jobs.len() {
+        if jobs[i].kind == kind {
+            if jobs.try_remove(i) is .Some(j) { j.close() }
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn start_job(mut jobs: Vec<Job>, mut a: App, kind: JobKind, args: Vec<str>, request: str) needs { std.sys.Env, std.sys.Process } {
+    // A newer scan replaces an older one.
+    drop_jobs(mut jobs, kind)
+    try {
+        let job = Job.start(kind, args)?
+        if !request.is_empty() { let _ = try job.child.write_all("$request\n") }
+        jobs.push_linear(move job)
+    } catch {
+        std.sys.IoError { kind: why, .. } => {
+            a.say("⚠ Could not start the background work: ${why.message()}")
+            if kind is .Run { a.run_ended() }
+        }
+    }
+}
+
+/// The straight-alpha RGBA bytes of a preview.
+fn pixels(image: CursorImage) -> Vec<u8> {
+    try { std.enc.hex_decode_vec(image.rgba)? } catch { std.Malformed { .. } => [] }
+}
+
+fn load_logo() -> Option<(Vec<u8>, u64, u64)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(path) = shipped_file("logo.png", "logo.png") else { return .None }
+    try {
+        let data = std.sys.Fs.read(path)?
+        let picture = image.decode(data, image.Caps.default())?
+        .Some((picture.pixels.clone(), picture.w.to_u64(), picture.h.to_u64()))
+    } catch { std.sys.IoError { .. } => .None, image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+}
+
+/// Everything known before the window opens.
+fn first_state() -> App needs { Host } {
+    let family = Family.detect()
+    let a = App {
+        family
+        native_blocked: if family == .Some(.NixOS) { nixos_unmanageable() } else { .None }
+        config_path: user_config_path()
+        relogin: cursor_needs_relogin()
+        settings: Settings.load()
+        cursors: builtins().map({ b => CursorTheme { name: b.name.clone(), label: b.label.clone(), installed: false, note: .Some(b.source.note()), preview: .None } })
+    }
+    a.recolor()
+    a.theme_read(omarchy_theme())
+    a.catalog_loaded(load_catalog(family))
+    a.rescan()
+    a
+}
+
+/// Opens the window and stays until it is closed.
+pub fn window_main() -> u8 needs { Host, ui.WindowHost } {
+    std.sys.Process.ignore_sigpipe()
+    let a = first_state()
+    let logo = load_logo()
+    let jobs: Vec<Job> = Vec.new_linear()
+    let opened = false
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    while r.next(
+        mut a,
+        { s, mut shell =>
+            // Wayland takes the window's application id from the title it opens with, and that has
+            // to match the .desktop file.
+            let title = if opened { APP_NAME } else { "Linux Toolbox" }
+            shell.window_with(ui.app.MAIN, title, ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 1180.0, h: 760.0 }, min: .Some(ui.Size { w: 820.0, h: 520.0 }) }
+                theme: if s.palette.dark { .Dark } else { .Light }
+                capacity: 8192
+            })
+            if !jobs.is_empty() { shell.every("tick", std.time.millis(TICK_MS), .Tick) }
+            // Only a desktop that has a theme file can change it.
+            if s.settings.tint is .System && s.system is .Some(_) { shell.every("theme", std.time.seconds(THEME_SECONDS), .CheckTheme) }
+        },
+        { _id, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut _cmds => s.update(msg) },
+    ) {
+        if r.has_open_error(ui.app.MAIN) {
+            say("The window could not be opened. Toolbox needs Wayland or X11 and a Vulkan driver.")
+            break
+        }
+        if !opened && r.is_open(ui.app.MAIN) {
+            opened = true
+            if logo is .Some((data, w, h)) {
+                r.with_window(ui.app.MAIN) { mut win => a.logo = .Some(win.upload_image(data, w, h)) }
+            }
+            r.invalidate(ui.app.MAIN)
+        }
+        if a.settings.tint is .System { a.theme_read(omarchy_theme()) }
+        let i: u64 = 0
+        let busy = !jobs.is_empty()
+        while i < jobs.len() {
+            if jobs[i].poll(mut a) {
+                i += 1
+            } else if jobs.try_remove(i) is .Some(j) {
+                let kind = j.kind
+                j.close()
+                if kind is .Run { a.run_ended() }
+            }
+        }
+        let asks = std.mem.take(mut a.asks)
+        for ask in asks {
+            match ask {
+                .Scan => start_job(mut jobs, mut a, .Scan, [SCAN_FLAG], "")
+                .ScanCleanup => {
+                    let args: Vec<str> = [CLEANUP_FLAG]
+                    if a.scope is .User { args.push("--user") }
+                    start_job(mut jobs, mut a, .Cleanup, args, "")
+                }
+                .Run { tasks } => {
+                    let request = RunRequest { tasks: tasks.clone(), family: a.family, scope: a.scope }
+                    start_job(mut jobs, mut a, .Run, [RUN_FLAG], std.json.encode(request))
+                }
+                .LoadCatalog => a.catalog_loaded(load_catalog(a.family))
+                .Launch { argv } => {
+                    try { launch(argv)? } catch {
+                        std.sys.IoError { kind, .. } => a.say("Could not launch ${argv[0]}: ${kind.message()}")
+                    }
+                }
+                .Copy { text } => { r.with_window(ui.app.MAIN) { mut win => let _ = win.clipboard_write(text) } }
+                .SaveSettings => {
+                    try { a.settings.save()? } catch { Failure { message } => a.say("⚠ $message") }
+                }
+                .UploadPreviews => {
+                    let old = std.mem.take(mut a.previews)
+                    r.with_window(ui.app.MAIN) { mut win =>
+                        for id in old { if !id.is_none() { win.release_image(id) } }
+                        for theme in a.cursors {
+                            let id = if theme.preview is .Some(p) {
+                                win.upload_image(pixels(p), p.width.to_u64(), p.height.to_u64())
+                            } else { ui.ImageId.none() }
+                            a.previews.push(id)
+                        }
+                    }
+                }
+            }
+        }
+        if busy || !asks.is_empty() { r.invalidate(ui.app.MAIN) }
+    }
+    std.Vec.drain_with(move jobs) { move j => j.close() }
+    0
+}

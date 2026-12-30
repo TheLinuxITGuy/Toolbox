@@ -14,5 +14,6 @@ pub fn main() -> u8 needs { Host } {
         Event.send(.Cleanup { items: scan_cleanup(Family.detect(), scope) })
         return 0
     }
-    0
+    if mode == PREVIEWS_FLAG { return previews_main(args) }
+    provide { ui.WindowHost } { window_main() }
 }

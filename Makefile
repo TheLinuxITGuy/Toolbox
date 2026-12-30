@@ -13,7 +13,14 @@ PREFIX    ?= /usr/local
 DESTDIR   ?=
 POLKITDIR ?= /usr/share/polkit-1/actions
 POLICY    := io.github.linuxtoolbox.policy
-BIN       := target/release/$(APP)
+BIN       := build/$(APP)
+
+# The Blood compiler and the Clang that finds wgpu-native. By default they are
+# downloaded into .toolchain (see scripts/toolchain.sh); set both to use your own.
+TOOLCHAIN := $(CURDIR)/.toolchain
+BLOOD     ?= $(TOOLCHAIN)/blood/blood
+CLANG     ?= $(TOOLCHAIN)/bin/clang
+RUN_BLOOD  = BLOOD_TOOLCHAIN=local BLOOD_CC='$(CLANG)' '$(BLOOD)'
 
 # Where the menu entry and icon go. Cinnamon and MATE (Linux Mint's menus)
 # only watch the app folders that existed when the session started, and a
@@ -38,17 +45,31 @@ DATADIR = $(PREFIX)/share/$(APP)
 OLD_APPDIR  = $(PREFIX)/share/applications
 OLD_ICONDIR = $(PREFIX)/share/icons/hicolor/scalable/apps
 
-.PHONY: all build test install uninstall install-user uninstall-user purge-user-data clean
+.PHONY: all toolchain build test test-all lint install uninstall install-user uninstall-user purge-user-data clean distclean
 
 all: build
 
-build:
-	cargo build --release
+toolchain:
+ifeq ($(BLOOD),$(TOOLCHAIN)/blood/blood)
+	@scripts/toolchain.sh '$(TOOLCHAIN)'
+endif
 
-test:
-	cargo test --release
+build: toolchain
+	@mkdir -p build
+	$(RUN_BLOOD) build -o $(BIN)
 
-# Deliberately has no recipe that builds: `sudo make install` must not run cargo as root.
+test: toolchain
+	$(RUN_BLOOD) test --skip-tag network
+
+# Also downloads a cursor theme.
+test-all: toolchain
+	$(RUN_BLOOD) test
+
+lint: toolchain
+	$(RUN_BLOOD) check
+	$(RUN_BLOOD) lint
+
+# Deliberately has no recipe that builds: `sudo make install` must not run the compiler as root.
 $(BIN):
 	@echo "error: $(BIN) not found; run 'make' as your normal user first." >&2; exit 1
 
@@ -59,6 +80,7 @@ install: $(BIN)
 	install -Dm755 $(BIN) $(DESTDIR)$(BINDIR)/$(APP)
 	sed 's|@BINDIR@|$(BINDIR)|g' $(APP).desktop | install -Dm644 /dev/stdin $(DESTDIR)$(APPDIR)/$(APP).desktop
 	install -Dm644 $(APP).svg $(DESTDIR)$(ICONDIR)/$(APP).svg
+	install -Dm644 -t $(DESTDIR)$(DATADIR) apps_config.csv logo.png
 	install -Dm644 -t $(DESTDIR)$(DATADIR)/cursors assets/cursors/Breeze.tar.xz assets/cursors/Breeze-COPYING assets/cursors/Breeze-COPYING-ICONS assets/cursors/Bibata-LICENSE assets/cursors/README.md
 	install -Dm644 -t $(DESTDIR)$(DATADIR)/cursors/previews assets/cursors/previews/*.png
 	@if [ "$(SKIP_POLKIT)" != 1 ]; then \
@@ -90,4 +112,7 @@ purge-user-data:
 	rm -f $(HOME)/.config/environment.d/zz-linux-toolbox-cursor.conf $(HOME)/.config/environment.d/90-linux-toolbox-cursor.conf
 
 clean:
-	cargo clean
+	rm -rf build
+
+distclean: clean
+	rm -rf .toolchain

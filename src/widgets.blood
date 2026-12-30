@@ -1,0 +1,222 @@
+/// The looks of the window, made from the chosen palette, and the few controls it is built from.
+namespace toolbox
+
+pub const CONTROL_H: f32 = 28.0
+const SMALL_H: f32 = 22.0
+const LINE_H: f32 = 20.0
+
+/// Styles for one frame.
+@derive(Copy)
+pub struct Look {
+    p: Palette
+    text: ui.StyleId
+    dim: ui.StyleId
+    small: ui.StyleId
+    strong: ui.StyleId
+    heading: ui.StyleId
+    title: ui.StyleId
+    accent: ui.StyleId
+    good: ui.StyleId
+    warn: ui.StyleId
+    bad: ui.StyleId
+    mono: ui.StyleId
+    button: ui.StyleId
+    small_button: ui.StyleId
+    chosen: ui.StyleId
+    quiet: ui.StyleId
+    go: ui.StyleId
+    disabled: ui.StyleId
+    small_disabled: ui.StyleId
+    clip: ui.StyleId
+    line: ui.StyleId
+}
+
+pub const BODY_PT: f32 = 14.0
+pub const MONO_PT: f32 = 12.5
+
+pub fn body_font() -> ui.Font { ui.Font.sized(BODY_PT, ui.FACE_REGULAR) }
+pub fn mono_font() -> ui.Font { ui.Font.sized(MONO_PT, ui.FACE_MONO) }
+
+fn ink(mut v: ui.View<Msg>, color: ui.Color, pt: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(pt, face) })
+}
+
+/// A control that can be pressed. `rest` is how far it stands out before it is touched.
+fn pressable(p: Palette, rest: ui.Color, pt: f32, pad: f32) -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(pad, 0.0)
+        radius: 5.0
+        bg: .Some(rest)
+        hover_bg: .Some(p.raised(0.16))
+        pressed_bg: .Some(p.raised(0.24))
+        border_w: 1.0
+        border: .Some(p.line)
+        hover_border: .Some(p.dim)
+        // Keyboard focus must be easy to see.
+        pressed_border: .Some(p.accent)
+        color: .Some(p.text)
+        font: ui.Font.sized(pt, ui.FACE_REGULAR)
+        text_align: .Some(.Center)
+    }
+}
+
+pub fn Look.new(mut v: ui.View<Msg>, p: Palette) -> Look {
+    let button = pressable(p, p.raised(0.09), BODY_PT, 10.0)
+    let small = pressable(p, p.raised(0.09), 12.5, 8.0)
+    let off = ui.Style { opacity: 0.45, hover_bg: .None, hover_border: .None, pressed_bg: .None, pressed_border: .None, ..button }
+    let small_off = ui.Style { opacity: 0.45, hover_bg: .None, hover_border: .None, pressed_bg: .None, pressed_border: .None, ..small }
+    Look {
+        p
+        text: ink(mut v, p.text, BODY_PT, ui.FACE_REGULAR)
+        dim: ink(mut v, p.dim, BODY_PT, ui.FACE_REGULAR)
+        small: ink(mut v, p.dim, 12.5, ui.FACE_REGULAR)
+        strong: ink(mut v, p.text, BODY_PT, ui.FACE_SEMIBOLD)
+        heading: ink(mut v, p.text, 17.0, ui.FACE_SEMIBOLD)
+        title: ink(mut v, p.text, 20.0, ui.FACE_SEMIBOLD)
+        accent: ink(mut v, p.accent, BODY_PT, ui.FACE_REGULAR)
+        good: ink(mut v, p.good, BODY_PT, ui.FACE_REGULAR)
+        warn: ink(mut v, p.warn, BODY_PT, ui.FACE_REGULAR)
+        bad: ink(mut v, p.bad, BODY_PT, ui.FACE_REGULAR)
+        mono: ink(mut v, p.text, MONO_PT, ui.FACE_MONO)
+        button: v.style(button)
+        small_button: v.style(small)
+        chosen: v.style(ui.Style { bg: .Some(p.chosen()), hover_bg: .Some(mix(p.chosen(), p.text, 0.1)), border: .Some(p.accent), ..button })
+        quiet: v.style(ui.Style { bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()), hover_border: .Some(ui.Color.clear()), ..button })
+        go: v.style(ui.Style {
+            bg: .Some(p.good)
+            hover_bg: .Some(mix(p.good, p.text, 0.2))
+            pressed_bg: .Some(mix(p.good, p.text, 0.35))
+            border: .Some(p.good)
+            color: .Some(p.bg)
+            font: ui.Font.sized(BODY_PT, ui.FACE_SEMIBOLD)
+            ..button
+        })
+        disabled: v.style(off)
+        small_disabled: v.style(small_off)
+        clip: v.style(ui.Style { clip_children: true })
+        line: v.style(ui.Style { bg: .Some(p.line) })
+    }
+}
+
+/// How wide a button for `label` is.
+fn button_w(mut v: ui.View<Msg>, label: str, pad: f32) -> ui.Sizing {
+    ui.Sizing.fixed(std.f32.ceil(v.measure_text(label, body_font())) + pad * 2.0 + 4.0)
+}
+
+/// A button that is as wide as its label.
+pub fn button(mut v: ui.View<Msg>, key: str, label: str, style: ui.StyleId, msg: Msg) {
+    let w = button_w(mut v, label, 10.0)
+    v.button_box(key, label, w, ui.Sizing.fixed(CONTROL_H), style, msg.clone())
+}
+
+/// A button that can be out of use.
+pub fn button_if(mut v: ui.View<Msg>, l: Look, key: str, label: str, enabled: bool, msg: Msg) {
+    if enabled { return button(mut v, key, label, l.button, msg) }
+    let w = button_w(mut v, label, 10.0)
+    disabled(mut v, l, key, label, w, CONTROL_H)
+}
+
+/// A button that is out of use, as only a look.
+pub fn disabled(mut v: ui.View<Msg>, l: Look, key: str, label: str, w: ui.Sizing, h: f32) {
+    let (style, ink) = if h < CONTROL_H { (l.small_disabled, l.small) } else { (l.disabled, l.text) }
+    v.row(key, ui.Box { w, h: ui.Sizing.fixed(h), align: .Center, justify: .Center, style }) { mut v =>
+        v.text("label", label, ink)
+    }
+    v.describe(ui.DISABLED, "")
+}
+
+pub fn wide_button(mut v: ui.View<Msg>, key: str, label: str, style: ui.StyleId, msg: Msg) {
+    // A plain button only centers its label when it is as wide as the label.
+    v.row(key, ui.Box { h: ui.Sizing.fixed(32.0), align: .Center, justify: .Center, style }) { mut v =>
+        let ink = v.lookup_style(style)
+        let plain = v.style(ui.Style { color: ink.color, font: ink.font })
+        v.text("label", label, plain)
+    }
+    v.on_click(msg.clone())
+    v.describe_label(label)
+}
+
+pub fn small_button(mut v: ui.View<Msg>, l: Look, key: str, label: str, width: f32, enabled: bool, msg: Msg) {
+    let w = ui.Sizing.fixed(width)
+    if enabled {
+        v.button_box(key, label, w, ui.Sizing.fixed(SMALL_H), l.small_button, msg.clone())
+    } else {
+        disabled(mut v, l, key, label, w, SMALL_H)
+    }
+}
+
+/// One choice out of several: a ring, filled when chosen, and its label.
+pub fn radio(mut v: ui.View<Msg>, l: Look, key: str, label: str, chosen: bool, msg: Msg) {
+    let p = l.p
+    let ring = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(p.raised(0.16))
+        border_w: if chosen { 5.0 } else { 1.0 }
+        border: .Some(if chosen { p.accent } else { p.dim })
+    })
+    let row = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.raised(0.12)), pressed_bg: .Some(p.raised(0.2)) })
+    v.row(key, ui.Box { h: ui.Sizing.fixed(CONTROL_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0), style: row }) { mut v =>
+        v.rect("ring", ui.Box { w: ui.Sizing.fixed(16.0), h: ui.Sizing.fixed(16.0), style: ring })
+        v.text("label", label, l.text)
+    }
+    v.on_click(msg.clone())
+    v.describe_radio(chosen)
+    v.describe_label(label)
+}
+
+pub fn separator(mut v: ui.View<Msg>, l: Look, key: str) {
+    v.rect(key, ui.Box { h: ui.Sizing.fixed(1.0), style: l.line })
+}
+
+/// Text on one line that is cut off where the room ends.
+pub fn cut_text(mut v: ui.View<Msg>, l: Look, key: str, text: str, style: ui.StyleId) {
+    v.row(key, ui.Box { h: ui.Sizing.fixed(LINE_H), align: .Center, style: l.clip }) { mut v =>
+        v.text("t", text, style)
+    }
+}
+
+/// How far along a run is, `width` points wide.
+pub fn progress(mut v: ui.View<Msg>, l: Look, key: str, width: f32, done: u64, total: u64) {
+    let p = l.p
+    let track = v.style(ui.Style { radius: 9.0, bg: .Some(p.well()), clip_children: true })
+    let bar = v.style(ui.Style { radius: 9.0, bg: .Some(p.chosen()) })
+    let label = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.5, ui.FACE_REGULAR), text_align: .Some(.Center) })
+    let part = done.to_f32() / std.num.max(total, 1).to_f32()
+    v.stack(key, ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(18.0), style: track }) { mut v =>
+        v.rect("bar", ui.Box { w: ui.Sizing.fixed(width * part), h: .Fill, style: bar })
+        v.text_box("label", "$done / $total steps", .Fill, .Fill, label)
+    }
+}
+
+/// A row of steps from 0 to `most`, filled up to `value`; click, drag or use the arrow keys.
+pub fn steps(mut v: ui.View<Msg>, l: Look, key: str, label: str, value: u64, most: u64) {
+    let p = l.p
+    let action = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 4.0, border_w: 1.0, border: .Some(ui.Color.clear()), pressed_border: .Some(p.accent) })
+    let on = v.style(ui.Style { bg: .Some(p.accent), radius: 2.0 })
+    let off = v.style(ui.Style { bg: .Some(p.raised(0.25)), radius: 2.0 })
+    v.stack(key, ui.Box { h: ui.Sizing.fixed(22.0) }) { mut v =>
+        v.button_box("action", "", .Fill, .Fill, action, .SetSaturation { value, done: true })
+        v.describe_label(label)
+        v.describe_range(value.to_f32(), 0.0, most.to_f32(), true, true)
+        v.on_drag({ ev =>
+            let next = std.f32.round(ev.ratio_x() * most.to_f32()).to_u64()
+            match ev.kind {
+                .Start | .Move => .Some(Msg.SetSaturation { value: next, done: false })
+                .End => .Some(Msg.SetSaturation { value: next, done: true })
+                .Cancel => .Some(Msg.SetSaturation { value, done: true })
+            }
+        })
+        let less = Msg.SetSaturation { value: if value > 0 { value - 1 } else { 0 }, done: true }
+        let more = Msg.SetSaturation { value: std.num.min(value + 1, most), done: true }
+        v.on_key(.Left, ui.Mods {}, less.clone())
+        v.on_key(.Down, ui.Mods {}, less.clone())
+        v.on_key(.Right, ui.Mods {}, more.clone())
+        v.on_key(.Up, ui.Mods {}, more.clone())
+        v.row("marks", ui.Box { h: .Fill, gap: 3.0, align: .Center, pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
+            v.decorative()
+            for i in 0..most + 1 {
+                v.row_ix(i, ui.Box { h: ui.Sizing.fixed(if i == value { 16.0 } else { 8.0 }), style: if i <= value { on } else { off } }) { _ => }
+            }
+        }
+    }
+}

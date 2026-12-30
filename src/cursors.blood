@@ -122,7 +122,7 @@ fn decode_xcursor(data: [u8]) -> Option<CursorImage> {
 fn bundled_preview(name: str) -> Option<CursorImage> needs { Host } {
     let path = bundled_cursor_file("previews/$name.png")?
     let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
-    let png = try { image.decode(data, image.Caps.default())? } catch { _ => return .None }
+    let png = try { image.decode(data, image.Caps.default())? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
     .Some(CursorImage { width: png.w, height: png.h, rgba: std.text.to_hex(png.pixels) })
 }
 

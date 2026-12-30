@@ -278,7 +278,7 @@ struct Generation {
 fn removable_generations() -> Vec<Generation> needs { std.sys.Fs } {
     let in_use: Vec<str> = []
     for path in [PROFILE, "/run/current-system", "/run/booted-system"] {
-        try { in_use.push(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => () }
+        if resolved(path) is .Some(found) { in_use.push(found.clone()) }
     }
     removable(generations(PROFILE), in_use)
 }
@@ -526,6 +526,7 @@ fn add_import(config: str) -> Option<str> {
 }
 
 /// A comment or string in Nix code.
+@derive(Copy)
 struct Blank {
     from: u64
     to: u64

@@ -1,0 +1,551 @@
+/// Draws the window: the bar at the top, the tab with the log below it, and the queue beside them.
+namespace toolbox
+
+pub const APP_NAME: str = "The Linux IT Guy Toolbox"
+
+const BAR_H: f32 = 60.0
+const PAD: f32 = 12.0
+const SCOPE_W: f32 = 176.0
+const COLORS_W: f32 = 84.0
+const RESCAN_W: f32 = 76.0
+const MENU_W: f32 = 230.0
+/// The strip between two panels that can be dragged to resize them.
+const GRIP: f32 = 7.0
+const LOG_LINE: f32 = 17.0
+
+fn px(pt: f32) -> ui.Sizing { ui.Sizing.fixed(pt) }
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let l = Look.new(mut v, a.palette)
+    let vp = v.vp()
+    // Room for the other panels always stays, however small the window gets.
+    let queue_w = std.f32.min(a.queue_w, vp.w - 460.0)
+    let log_h = std.f32.min(a.log_h, vp.h - BAR_H - 200.0)
+    let root = v.style(ui.Style { bg: .Some(l.p.bg) })
+    let grip = v.style(ui.Style { bg: .Some(l.p.bg), hover_bg: .Some(l.p.raised(0.2)), pressed_bg: .Some(l.p.chosen()) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.col("page", ui.Box.fill()) { mut v =>
+            top_bar(mut v, l, a)
+            separator(mut v, l, "under-bar")
+            v.row("main", ui.Box.fill()) { mut v =>
+                v.col("left", ui.Box.fill()) { mut v =>
+                    v.col("tab", ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets.all(PAD), style: l.clip }) { mut v =>
+                        match a.tab {
+                            .Apps => apps_tab(mut v, l, a)
+                            .Cursor => cursor_tab(mut v, l, a)
+                            .System => system_tab(mut v, l, a)
+                            .Cleanup => cleanup_tab(mut v, l, a)
+                        }
+                    }
+                    separator(mut v, l, "over-log")
+                    v.rect("log-grip", ui.Box { h: px(GRIP), style: grip })
+                    v.on_drag({ ev => if ev.kind is .Move { .Some(Msg.ResizeLog(vp.h - ev.y)) } else { .None } })
+                    log_panel(mut v, l, a, vp.w - queue_w - GRIP - 1.0, log_h)
+                }
+                v.rect("queue-grip", ui.Box { w: px(GRIP), h: .Fill, style: grip })
+                v.on_drag({ ev => if ev.kind is .Move { .Some(Msg.ResizeQueue(vp.w - ev.x)) } else { .None } })
+                v.rect("queue-edge", ui.Box { w: px(1.0), h: .Fill, style: l.line })
+                v.col("queue", ui.Box { w: px(queue_w), h: .Fill, gap: 6.0, pad: ui.Insets.all(PAD), style: l.clip }) { mut v =>
+                    if a.run is .Some(run) { run_panel(mut v, l, a, run, queue_w - PAD * 2.0) } else { queue_panel(mut v, l, a) }
+                }
+            }
+        }
+        if a.popup is .Some(popup) { popup_menu(mut v, l, a, popup) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The bar at the top
+// ---------------------------------------------------------------------------
+
+fn top_bar(mut v: ui.View<Msg>, l: Look, a: App) {
+    v.row("bar", ui.Box { h: px(BAR_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        if a.logo is .Some(logo) {
+            let round = v.style(ui.Style { radius: 8.0 })
+            v.image_styled("logo", ui.Size { w: 44.0, h: 44.0 }, logo, round)
+            v.describe_image(APP_NAME)
+        } else {
+            v.text("name", APP_NAME, l.title)
+        }
+        v.spacer("after-logo", px(4.0), px(1.0))
+        for (tab, name) in [(Tab.Apps, "Apps"), (Tab.Cursor, "Cursor"), (Tab.System, "System"), (Tab.Cleanup, "Cleanup")] {
+            button(mut v, name, name, if a.tab == tab { l.chosen } else { l.quiet }, .Show(tab))
+        }
+        v.space()
+        v.text("distro", if a.family is .Some(f) { f.name() } else { "unsupported distro" }, l.dim)
+        let scope = if a.scope is .System { "Flatpak: system-wide ▾" } else { "Flatpak: per-user ▾" }
+        v.button_box("scope", scope, px(SCOPE_W), px(CONTROL_H), l.button, .Open(.Scope))
+        v.button_box("colors", "Colors ▾", px(COLORS_W), px(CONTROL_H), l.button, .Open(.Colors))
+        v.button_box("rescan", "Rescan", px(RESCAN_W), px(CONTROL_H), l.button, .Rescan)
+    }
+}
+
+/// A menu below its button in the bar. A click anywhere else closes it.
+fn popup_menu(mut v: ui.View<Msg>, l: Look, a: App, popup: Popup) {
+    let p = l.p
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true })
+    let outside = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let panel = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.card)
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(p.line)
+        pad: ui.Insets.all(8.0)
+        shadow_blur: 14.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.3
+    })
+    let from_right = PAD + RESCAN_W + 8.0 + (if popup is .Scope { COLORS_W + 8.0 } else { 0.0 })
+    v.stack("popup", ui.Box { h: .Fill, style: cover }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .ClosePopup)
+        v.rect("outside", ui.Box { h: .Fill, style: outside })
+        v.on_click(.ClosePopup)
+        v.decorative()
+        v.row("place", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR_H - 12.0, right: from_right, bottom: 0.0 } }) { mut v =>
+            v.space()
+            v.col("panel", ui.Box { w: px(MENU_W), style: panel }) { mut v =>
+                match popup {
+                    .Scope => {
+                        radio(mut v, l, "system", "System-wide (needs admin)", a.scope is .System, .SetScope(.System))
+                        radio(mut v, l, "user", "Per-user (no admin)", a.scope is .User, .SetScope(.User))
+                    }
+                    // Stays open, so several themes can be tried in a row.
+                    .Colors => {
+                        for t in TINTS {
+                            radio(mut v, l, t.name(), t.name(), a.settings.tint == t, .SetTint(t))
+                        }
+                        v.text("about", "Match system follows your Omarchy theme and is Dark on other desktops.", l.small)
+                        v.spacer("gap", px(1.0), px(6.0))
+                        separator(mut v, l, "line")
+                        v.spacer("gap2", px(1.0), px(6.0))
+                        v.row("saturation", ui.Box { align: .Center }) { mut v =>
+                            v.text("name", "Saturation", l.text)
+                            v.space()
+                            v.text("value", "${a.settings.saturation}", l.dim)
+                        }
+                        steps(mut v, l, "steps", "Saturation", a.settings.saturation, MAX_SATURATION)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tabs
+// ---------------------------------------------------------------------------
+
+fn apps_tab(mut v: ui.View<Msg>, l: Look, a: App) {
+    let p = l.p
+    v.row("search", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        let box = v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 0.0)
+            radius: 5.0
+            bg: .Some(p.well())
+            border_w: 1.0
+            border: .Some(p.line)
+            hover_border: .Some(p.dim)
+            pressed_border: .Some(p.accent)
+            color: .Some(if a.filter.is_empty() { p.dim } else { p.text })
+            caret_ink: .Some(p.text)
+        })
+        let spec = ui.FieldSpec { w: px(260.0), h: px(CONTROL_H), font: .Some(body_font()), style: box }
+        v.field("filter", "Search apps…", a.filter, spec, { move text => Msg.Search(text) })
+        if !a.filter.is_empty() { small_button(mut v, l, "clear", "✖", 24.0, true, .Search("")) }
+        v.space()
+        button(mut v, "edit", "Edit apps_config.csv", l.button, .EditCatalog)
+        button(mut v, "reload", "Reload", l.button, .ReloadCatalog)
+    }
+    if a.family == .Some(.NixOS) {
+        let note = a.native_blocked ?? "System apps go into /etc/nixos/linux-toolbox.nix, which is added to the imports in configuration.nix, and nixos-rebuild applies them."
+        v.text("nixos", note, l.small)
+    }
+    separator(mut v, l, "line")
+    let needle = a.filter.trim().lower()
+    v.scroll("list", ui.Box.fill()) { mut v =>
+        if a.apps.is_empty() {
+            v.text("none", "No apps loaded. Check the log for apps_config.csv errors.", l.text)
+        }
+        let i: u64 = 0
+        while i < a.apps.len() {
+            let category = a.apps[i].category.clone()
+            let end = i
+            let found: Vec<u64> = []
+            while end < a.apps.len() && a.apps[end].category == category {
+                if a.apps[end].matches(needle) { found.push(end) }
+                end += 1
+            }
+            if !found.is_empty() {
+                // Searching opens every group.
+                let open = !needle.is_empty() || !a.folded.contains(category)
+                v.col_ix(i, ui.Box {}) { mut v =>
+                    let head = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.raised(0.09)), pressed_bg: .Some(p.raised(0.16)) })
+                    v.row("head", ui.Box { h: px(34.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(4.0, 0.0), style: head }) { mut v =>
+                        v.text("fold", if open { "▾" } else { "▸" }, l.dim)
+                        v.text("name", category, l.heading)
+                    }
+                    v.on_click(.Fold(category.clone()))
+                    v.describe_label(category)
+                    if open { for n in found { app_row(mut v, l, a, n) } }
+                }
+            }
+            i = end
+        }
+    }
+}
+
+fn app_row(mut v: ui.View<Msg>, l: Look, a: App, n: u64) {
+    let app = a.apps[n]
+    let row = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.p.card) })
+    v.row_ix(n, ui.Box { h: px(32.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 22.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: row }) { mut v =>
+        v.text("label", app.label, l.strong)
+        cut_text(mut v, l, "notes", app.notes, l.dim)
+        let native = !app.native.is_empty() && a.native_blocked is .None
+        if a.family is .Some(fam) {
+            if native {
+                let run = app.exec.split_whitespace()
+                let install = Task.Native { action: .Install, label: app.label.clone(), packages: app.native.clone() }
+                let remove = Task.Native { action: .Remove, label: app.label.clone(), packages: app.native.clone() }
+                let queued: Option<Action> = .None
+                for t in a.queue { if queued is .None { queued = t.native_action(app.native) } }
+                source_controls(mut v, l, "native", fam.manager(), a.native_presence(app), queued, install, remove, run)
+                if app.flatpak is .Some(_) { v.rect("between", ui.Box { w: px(1.0), h: px(18.0), style: l.line }) }
+            }
+        }
+        if app.flatpak is .Some(id) {
+            let run: Vec<str> = ["flatpak", "run"]
+            run.push(id.clone())
+            let install = Task.Flatpak { action: .Install, label: app.label.clone(), id: id.clone() }
+            let remove = Task.Flatpak { action: .Remove, label: app.label.clone(), id: id.clone() }
+            let queued: Option<Action> = .None
+            for t in a.queue { if queued is .None { queued = t.flatpak_action(id) } }
+            source_controls(mut v, l, "flatpak", "Flatpak", a.flatpak_presence(id), queued, install, remove, run)
+        }
+    }
+}
+
+/// Whether one source of an app is installed, and the buttons to change that and to start it.
+fn source_controls(mut v: ui.View<Msg>, l: Look, key: str, source: str, presence: Presence, queued: Option<Action>, install: Task, remove: Task, run: Vec<str>) {
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        v.text("source", source, l.dim)
+        if presence is .Installed | .Theirs {
+            v.text("installed", if presence is .Theirs { "installed by your configuration" } else { "installed" }, l.good)
+            if !run.is_empty() {
+                small_button(mut v, l, "launch", "▶", 26.0, true, .Launch(run.clone()))
+                v.describe_label("Launch")
+            }
+        }
+        if queued == .Some(.Install) {
+            button(mut v, "install", "✔ Install queued", l.chosen, .Toggle(install.clone()))
+        } else if queued == .Some(.Remove) {
+            button(mut v, "remove", "✔ Remove queued", l.chosen, .Toggle(remove.clone()))
+        } else {
+            if presence is .Unknown | .Installed { button(mut v, "remove", "Remove", l.button, .Toggle(remove.clone())) }
+            if presence is .Unknown | .Missing { button(mut v, "install", "Install", l.button, .Toggle(install.clone())) }
+        }
+    }
+}
+
+fn cursor_tab(mut v: ui.View<Msg>, l: Look, a: App) {
+    v.text("title", "Cursor theme", l.heading)
+    let current = "unknown"
+    let session: Option<str> = .None
+    if a.scan is .Some(scan) {
+        current = scan.current_cursor.clone() ?? "unknown"
+        session = scan.session_cursor.clone()
+    }
+    v.text("current", "Saved theme: $current", l.text)
+    if session is .Some(shown) {
+        if a.relogin && shown != current {
+            v.text("relogin", "This COSMIC session is still showing $shown. COSMIC loads the cursor at login, so log out and back in to switch.", l.warn)
+        }
+    }
+    v.scroll("list", ui.Box.fill()) { mut v =>
+        for i in 0..a.cursors.len() {
+            let theme = a.cursors[i]
+            v.row_ix(i, ui.Box { h: px(36.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.row("icon", ui.Box { w: px(32.0), h: px(32.0), align: .Center, justify: .Center }) { mut v =>
+                    if theme.preview is .Some(image) {
+                        if i < a.previews.len() {
+                            // Drawn at half its pixel size, so it stays sharp on 2x screens.
+                            let size = ui.Size { w: image.width.to_f32() * 0.5, h: image.height.to_f32() * 0.5 }
+                            v.image("preview", size, a.previews[i])
+                            v.decorative()
+                        }
+                    }
+                }
+                v.row("pick", ui.Box { w: .Hug }) { mut v =>
+                    pick_cursor(mut v, l, theme, a.cursor_choice == theme.name)
+                }
+                if theme.installed {
+                    v.text("installed", "installed", l.good)
+                } else if theme.note is .Some(note) {
+                    v.text("note", note, l.dim)
+                }
+                if theme.name == current { v.text("active", "· active", l.strong) }
+            }
+        }
+    }
+    let task = Task.Cursor { theme: a.cursor_choice.clone() }
+    v.row("buttons", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        if a.queued(task) {
+            button(mut v, "queue", "✔ Queued (click to remove)", l.chosen, .Toggle(task.clone()))
+        } else {
+            button(mut v, "queue", "+ Add to queue", l.button, .Toggle(task.clone()))
+        }
+        button_if(mut v, l, "apply", "Apply now", !a.running(), .ApplyCursor)
+    }
+    v.text("about", "Themes are installed per-user into ~/.local/share/icons (no admin needed) and applied via gsettings (GNOME, Cinnamon, MATE, Budgie), plasma-apply-cursortheme (KDE), xfconf (Xfce), hyprctl/swaymsg (live), plus the XCursor default, GTK settings.ini and ~/.config/environment.d.", l.small)
+}
+
+fn pick_cursor(mut v: ui.View<Msg>, l: Look, theme: CursorTheme, chosen: bool) {
+    let w = std.f32.ceil(v.measure_text(theme.label, body_font())) + 40.0
+    v.col("fit", ui.Box { w: px(w) }) { mut v =>
+        radio(mut v, l, "radio", theme.label, chosen, .PickCursor(theme.name.clone()))
+    }
+}
+
+fn system_tab(mut v: ui.View<Msg>, l: Look, a: App) {
+    v.text("title", "System", l.heading)
+    let flatpak = if a.scan is .Some(scan) {
+        if scan.flatpak_available { "available" } else { "not installed (installed automatically when needed)" }
+    } else { "checking…" }
+    let rows: [(str, str); 4] = [
+        ("Distribution family", if a.family is .Some(f) { f.name() } else { "unsupported (Flatpak only)" }),
+        ("Package manager", if a.family is .Some(f) { f.manager() } else { "none" }),
+        ("Flatpak", flatpak),
+        ("App list", a.source.clone()),
+    ]
+    for (name, value) in rows {
+        v.row(name, ui.Box { h: px(24.0), align: .Center, gap: 16.0 }) { mut v =>
+            v.text_box("name", name, px(150.0), .Hug, l.dim)
+            v.text("value", value, l.text)
+        }
+    }
+    v.row("buttons", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+        if a.queued(.UpgradeSystem) {
+            button(mut v, "system", "✔ System update queued", l.chosen, .Toggle(.UpgradeSystem))
+        } else {
+            button_if(mut v, l, "system", "+ Queue system update", a.family is .Some(_) && a.native_blocked is .None, .Toggle(.UpgradeSystem))
+        }
+        if a.queued(.UpdateFlatpaks) {
+            button(mut v, "flatpaks", "✔ Flatpak update queued", l.chosen, .Toggle(.UpdateFlatpaks))
+        } else {
+            button(mut v, "flatpaks", "+ Queue Flatpak update", l.button, .Toggle(.UpdateFlatpaks))
+        }
+    }
+}
+
+fn cleanup_tab(mut v: ui.View<Msg>, l: Look, a: App) {
+    v.text("title", "Cleanup", l.heading)
+    v.text("about", "Pick what to clear. Nothing is deleted until you run the queue, and your apps and personal files are never touched.", l.dim)
+    separator(mut v, l, "line")
+    let .Some(items) = a.cleanup else {
+        v.text("busy", if a.running() { "Waiting for the run to finish…" } else { "${spinner(a.ticks)} Checking how much space can be freed…" }, l.text)
+        return
+    }
+    v.scroll("list", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        for i in 0..items.len() {
+            let item = items[i]
+            let task = Task.Clean { what: item.kind }
+            v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                v.row("row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("label", item.kind.label(), l.strong)
+                    v.space()
+                    match item.bytes {
+                        .Some(0) => v.text("size", "clean", l.good)
+                        .Some(bytes) => v.text("size", "about ${human(bytes)}", l.strong)
+                        .None => v.text("size", "size unknown", l.dim)
+                    }
+                    if a.queued(task) {
+                        button(mut v, "queue", "✔ Queued", l.chosen, .Toggle(task.clone()))
+                    } else {
+                        button_if(mut v, l, "queue", "+ Add to queue", !item.is_clean(), .Toggle(task.clone()))
+                    }
+                }
+                v.text("detail", item.detail, l.small)
+            }
+        }
+    }
+}
+
+fn spinner(ticks: u64) -> str { ["◐", "◓", "◑", "◒"][ticks / 3 % 4].clone() }
+
+// ---------------------------------------------------------------------------
+// The queue and the run
+// ---------------------------------------------------------------------------
+
+fn queue_panel(mut v: ui.View<Msg>, l: Look, a: App) {
+    v.text("title", "Queue (${a.queue.len()})", l.heading)
+    if a.queue.any({ t => t.run_priority() < 2 }) { v.text("first", "System and Flatpak updates always run first.", l.small) }
+    if a.queue.any({ t => t is .Clean { .. } }) { v.text("last", "Cleanup always runs last.", l.small) }
+    separator(mut v, l, "line")
+    v.scroll("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+        if a.queue.is_empty() {
+            v.text("empty", "Nothing queued yet. Pick apps, a cursor theme or system updates, then run them all in one go.", l.dim)
+        }
+        for i in 0..a.queue.len() {
+            v.row_ix(i, ui.Box { h: px(28.0), align: .Center, gap: 4.0 }) { mut v =>
+                cut_text(mut v, l, "title", "${i + 1}. ${a.queue[i].title()}", l.text)
+                small_button(mut v, l, "up", "▲", 26.0, i > 0 && a.can_swap(i - 1), .Swap(if i > 0 { i - 1 } else { 0 }))
+                small_button(mut v, l, "down", "▼", 26.0, a.can_swap(i), .Swap(i))
+                small_button(mut v, l, "remove", "✖", 26.0, true, .Unqueue(i))
+            }
+        }
+    }
+    if a.needs_root() {
+        v.text("admin", "Needs administrator access. You will be asked once for the whole run.", l.small)
+    }
+    v.row("buttons", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        button_if(mut v, l, "clear", "Clear", !a.queue.is_empty(), .ClearQueue)
+        if a.queue.is_empty() {
+            disabled(mut v, l, "run", "▶ Apply / Run Queue", .Fill, 32.0)
+        } else {
+            wide_button(mut v, "run", "▶ Apply / Run Queue", l.go, .RunQueue)
+        }
+    }
+}
+
+fn run_panel(mut v: ui.View<Msg>, l: Look, a: App, run: RunView, width: f32) {
+    let total = run.tasks.len()
+    let done: u64 = 0
+    for s in run.states { if !(s is .Pending | .Running) { done += 1 } }
+    let title = if !run.finished { "Running…" } else if run.cancelled { "Run stopped" } else { "Run finished" }
+    v.text("title", title, l.heading)
+    progress(mut v, l, "progress", width, done, total)
+    separator(mut v, l, "line")
+    v.scroll("list", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+        for i in 0..total {
+            v.col_ix(i, ui.Box {}) { mut v =>
+                let state = run.states[i]
+                v.row("row", ui.Box { gap: 8.0 }) { mut v =>
+                    let (mark, style) = match state {
+                        .Pending => ("•", l.dim)
+                        .Running => (spinner(a.ticks), l.accent)
+                        .Done => ("✔", l.good)
+                        .Failed { .. } => ("✖", l.bad)
+                        .Skipped => ("–", l.dim)
+                    }
+                    v.text_box("mark", mark, px(16.0), .Hug, style)
+                    v.text_box("title", run.tasks[i].title(), .Fill, .Hug, if state is .Running { l.strong } else { l.text })
+                }
+                if state is .Failed { why } {
+                    v.row("why", ui.Box { pad: ui.Insets { left: 24.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.text_box("text", why, .Fill, .Hug, l.bad)
+                    }
+                }
+            }
+        }
+    }
+    let ahead = if run.from_queue && !run.finished { total } else { 0 }
+    let more = if a.queue.len() > ahead { a.queue.len() - ahead } else { 0 }
+    if more > 0 { v.text("more", "$more more task(s) queued for the next run.", l.small) }
+    if run.finished {
+        wide_button(mut v, "dismiss", "Done, back to queue", l.button, .Dismiss)
+    } else if a.stopping {
+        disabled(mut v, l, "stopping", "Stopping after current step…", .Fill, 32.0)
+    } else {
+        wide_button(mut v, "stop", "■ Stop after current step", l.button, .Stop)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The log
+// ---------------------------------------------------------------------------
+
+/// How many rows of `cols` columns a line takes.
+fn rows_of(line: str, cols: u64) -> u64 {
+    if line.len <= cols { return 1 }
+    let rows: u64 = 1
+    let at: u64 = 0
+    for c in std.text.chars(line) {
+        let w = std.text.char_width(c)
+        if at + w > cols {
+            rows += 1
+            at = 0
+        }
+        at += w
+    }
+    rows
+}
+
+/// Row `n` of a line that is cut into rows of `cols` columns.
+fn row_of(line: str, cols: u64, n: u64) -> str {
+    if line.len <= cols { return line.clone() }
+    let out = ""
+    let row: u64 = 0
+    let at: u64 = 0
+    for c in std.text.chars(line) {
+        let w = std.text.char_width(c)
+        if at + w > cols {
+            row += 1
+            at = 0
+        }
+        at += w
+        if row == n { std.text.push_char(mut out, c) }
+        if row > n { break }
+    }
+    out
+}
+
+fn log_panel(mut v: ui.View<Msg>, l: Look, a: App, w: f32, h: f32) {
+    let p = l.p
+    let well = v.style(ui.Style { bg: .Some(p.well()), radius: 5.0, clip_children: true })
+    v.col("log", ui.Box { h: px(h - GRIP), gap: 4.0, pad: ui.Insets { left: PAD, top: 0.0, right: PAD, bottom: PAD } }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("title", "Log", l.strong)
+            v.space()
+            small_button(mut v, l, "copy", "Copy", 52.0, true, .CopyLog)
+            small_button(mut v, l, "clear", "Clear", 52.0, true, .ClearLog)
+        }
+        let inner_w = w - PAD * 2.0 - 24.0
+        let inner_h = h - GRIP - PAD - 26.0 - 8.0
+        let char_w = v.measure_text("0000000000", mono_font()) / 10.0
+        let cols = std.num.max(std.f32.floor(inner_w / std.f32.max(char_w, 1.0)).to_u64(), 20)
+        let shown = std.num.max(std.f32.floor(inner_h / LOG_LINE).to_u64(), 1)
+        // Only the rows in sight are declared, however long the log is.
+        let total: u64 = 0
+        for line in a.log { total += rows_of(line, cols) }
+        let most_up = if total > shown { total - shown } else { 0 }
+        let up = std.num.min(std.f32.round(a.log_up / LOG_LINE).to_u64(), most_up)
+        let first = most_up - up
+        let limit = most_up.to_f32() * LOG_LINE
+        v.stack("text", ui.Box { h: .Fill, style: well }) { mut v =>
+            v.on_input_masked(ui.InputMask.of(.Wheel), { move ev =>
+                if ev.kind is .Wheel { dy, precise, .. } {
+                    let by = if precise { dy } else { dy * LOG_LINE * 3.0 }
+                    // Counted from where the log really is, not from beyond its start.
+                    let beyond = std.f32.max(a.log_up - limit, 0.0)
+                    .Send(Msg.ScrollLog(by + beyond))
+                } else { .Pass }
+            })
+            v.col("rows", ui.Box { h: .Fill, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                let at: u64 = 0
+                for i in 0..a.log.len() {
+                    if at >= first + shown { break }
+                    let n = rows_of(a.log[i], cols)
+                    for r in 0..n {
+                        if at + r >= first && at + r < first + shown {
+                            v.row_ix(at + r - first, ui.Box { h: px(LOG_LINE), align: .Center }) { mut v =>
+                                v.text("t", row_of(a.log[i], cols, r), l.mono)
+                            }
+                        }
+                    }
+                    at += n
+                }
+            }
+            if most_up > 0 {
+                let track = inner_h + 8.0
+                let size = std.f32.max(track * shown.to_f32() / total.to_f32(), 20.0)
+                let top = (track - size) * first.to_f32() / most_up.to_f32()
+                let thumb = v.style(ui.Style { bg: .Some(p.raised(0.35)), hover_bg: .Some(p.dim), pressed_bg: .Some(p.accent), radius: 3.0 })
+                v.row("bar", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top, right: 2.0, bottom: 0.0 } }) { mut v =>
+                    v.space()
+                    v.rect("thumb", ui.Box { w: px(6.0), h: px(size), style: thumb })
+                }
+            }
+        }
+    }
+}

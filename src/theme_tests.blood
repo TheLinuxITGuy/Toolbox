@@ -1,0 +1,37 @@
+namespace toolbox
+
+test "every tint is readable" {
+    for tint in TINTS {
+        for saturation in 0..MAX_SATURATION + 1 {
+            let p = Palette.new(Settings { tint, saturation }, .None)
+            for on in [p.bg, p.card] {
+                assert contrast(p.text, on) >= 7.0
+                assert contrast(p.dim, on) >= 4.5
+                assert contrast(p.accent, on) >= 3.0
+                assert contrast(p.good, on) >= 3.0
+                assert contrast(p.warn, on) >= 3.0
+                assert contrast(p.bad, on) >= 3.0
+            }
+            assert contrast(p.text, p.chosen()) >= 4.5
+        }
+    }
+}
+
+test "omarchy colors" {
+    let text = "mode = \"dark\"\naccent = \"#faa968\"\nbackground = \"#05182e\"\nforeground = \"#f6dcac\"\nred = \"#06192f\"\n"
+    let .Some(p) = omarchy_palette(text) else { assert false }
+    assert p.dark
+    assert p.accent == ui.Color.from_rgb(0xfaa968, 1.0)
+    // An unreadable theme color is replaced.
+    assert p.bad == dark_palette().bad
+    assert omarchy_palette("") is .None
+}
+
+test "settings round trip" {
+    for tint in TINTS {
+        let s = Settings { tint, saturation: 3 }
+        assert Settings.parse(s.to_text()) == s
+    }
+    assert Settings.parse("") == Settings {}
+    assert Settings.parse("colors = Plaid\nsaturation = 99\n") == Settings { tint: .System, saturation: 10 }
+}

@@ -3,7 +3,7 @@
 ![GitHub License](https://img.shields.io/github/license/TheLinuxITGuy/toolbox?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
 ![GitHub last commit](https://img.shields.io/github/last-commit/TheLinuxITGuy/toolbox?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
 
-A fast Rust desktop app for installing or removing apps, changing your mouse cursor, and running Linux admin tasks with one click.
+A fast desktop app, written in [Blood](https://github.com/anomalyco/blood), for installing or removing apps, changing your mouse cursor, and running Linux admin tasks with one click.
 
 ![Apps](Screenshot/readme-apps-dark.png)
 
@@ -17,13 +17,13 @@ A fast Rust desktop app for installing or removing apps, changing your mouse cur
 
 ## Features
 
-- **Action queue.** Add Install/Remove for any app (system package or Flatpak), a cursor theme, *Update system* and *Update Flatpaks*. You can reorder items (⬆/⬇), remove them (✖) or clear the queue, then press **Apply / Run Queue**. *Update system* and *Update Flatpaks* always run first, so apps install onto an up-to-date system. The run panel shows each step's live state, a progress bar and a full log. *Stop after current step* lets you cancel cleanly. Steps that succeeded leave the queue; failed steps stay so you can retry them.
+- **Action queue.** Add Install/Remove for any app (system package or Flatpak), a cursor theme, *Update system* and *Update Flatpaks*. You can reorder items (▲/▼), remove them (✖) or clear the queue, then press **Apply / Run Queue**. *Update system* and *Update Flatpaks* always run first, so apps install onto an up-to-date system. The run panel shows each step's live state, a progress bar and a full log. *Stop after current step* lets you cancel cleanly. Steps that succeeded leave the queue; failed steps stay so you can retry them.
 - **One authentication per run.** Every privileged step goes to a single helper process started with `pkexec` (see below).
-- **Installed-state detection** runs on a background thread at startup and after each run, using `pacman -Qq`, `dpkg-query` or `rpm -qa` (on NixOS, Toolbox's own module and the commands on your system), plus `flatpak list`. Each row shows only the actions that make sense, and installed apps get a ⏵ Launch button.
+- **Installed-state detection** runs in the background at startup and after each run, using `pacman -Qq`, `dpkg-query` or `rpm -qa` (on NixOS, Toolbox's own module and the commands on your system), plus `flatpak list`. Each row shows only the actions that make sense, and installed apps get a ▶ Launch button.
 - **User-editable app list** (`apps_config.csv`), with *Edit* and *Reload* buttons in the Apps tab.
 - **Cursor themes.** Bibata Modern Classic, Bibata Modern Ice and KDE's Breeze are built in, and every cursor theme already on the system is listed too. Breeze ships with Toolbox, so it installs offline. You can queue a theme or apply it immediately.
 - **Cleanup.** The Cleanup tab shows how much space you can get back from package downloads, unused Flatpak runtimes, logs older than 14 days and, on NixOS, old generations and unused packages. Nothing is picked for you, and nothing is deleted until you run the queue. Cleanup always runs last. Your apps and personal files are never touched.
-- **Color themes.** Pick from nine in the 🎨 Colors menu, and set how vivid they are. *Match system* follows your Omarchy theme and changes with it; on other desktops it is Dark. Your choice is saved in `~/.config/linux-toolbox/settings.conf`.
+- **Color themes.** Pick from nine in the Colors menu, and set how vivid they are. *Match system* follows your Omarchy theme and changes with it; on other desktops it is Dark. Your choice is saved in `~/.config/linux-toolbox/settings.conf`.
 
 ## Omarchy themes
 
@@ -45,7 +45,7 @@ Open a terminal, paste this with **Ctrl + Shift + V** and press Enter:
 curl -fsSL https://raw.githubusercontent.com/TheLinuxITGuy/Toolbox/main/install.sh | bash
 ```
 
-It installs the build tools for your distro, downloads Toolbox into `~/Toolbox`, builds it and installs it. Your password stays hidden while you type it. The first build takes a few minutes. After that, open **TLIG Toolbox** from your app menu.
+It installs the build tools for your distro, downloads Toolbox into `~/Toolbox`, builds it and installs it. Your password stays hidden while you type it. The first build also downloads the Blood compiler (about 145 MB, 280 MB unpacked). After that, open **TLIG Toolbox** from your app menu.
 
 <details>
 <summary>Manual install</summary>
@@ -55,26 +55,27 @@ It installs the build tools for your distro, downloads Toolbox into `~/Toolbox`,
 **Arch**
 
 ```bash
-sudo pacman -S --needed git base-devel rust polkit curl xz
+sudo pacman -S --needed git base-devel clang lld wayland libxkbcommon libxcb freetype2 harfbuzz fontconfig vulkan-icd-loader polkit curl unzip xz
 ```
 
-**Debian** (also Ubuntu, Pop!_OS and Mint)
+If you have no Vulkan driver yet, also install the one for your graphics card, or `vulkan-swrast`, which works on every computer.
+
+**Debian** (12 or newer, also Ubuntu and Pop!_OS 24.04 and Mint 22 or newer)
 
 ```bash
-sudo apt update && sudo apt install -y git build-essential curl xz-utils pkexec &&
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+sudo apt update && sudo apt install -y git build-essential clang-19 lld-19 libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libvulkan1 mesa-vulkan-drivers curl unzip xz-utils pkexec
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install -y git rust cargo gcc make polkit curl xz
+sudo dnf install -y git gcc make clang lld wayland-devel libxkbcommon-devel libxcb-devel freetype-devel harfbuzz-devel fontconfig-devel vulkan-loader mesa-vulkan-drivers polkit curl unzip xz
 ```
 
 **Silverblue**
 
 ```bash
-sudo rpm-ostree install -y git rust cargo gcc make
+sudo rpm-ostree install -y git gcc make clang lld wayland-devel libxkbcommon-devel libxcb-devel freetype-devel harfbuzz-devel fontconfig-devel
 ```
 
 **NixOS** uses its own steps, see [NixOS](#nixos).
@@ -141,15 +142,17 @@ Uninstalling keeps your app list, color theme and cursor themes. `make purge-use
 
 | Problem | Fix |
 |---|---|
-| `cargo: command not found` | Run `. "$HOME/.cargo/env"` or open a new terminal |
-| Build needs a newer Rust (1.92+) | Run the `curl … rustup` line from the Debian step, then `make` again |
+| `Clang 19 or newer is missing` or `a development package is missing` | Install the packages for your distro from [Pick your distro](#1-pick-your-distro), then run `make` again |
+| `The window could not be opened` | Install a Vulkan driver: `mesa-vulkan-drivers` (Debian, Fedora) or `vulkan-swrast` (Arch) |
+| The program stops with `Illegal instruction` | Blood needs an Intel Haswell (2013), AMD Zen (2017) or newer processor |
 | `destination path 'Toolbox' already exists` | Use the update command above |
 | No password window when running the queue | Install a polkit agent, such as `hyprpolkitagent` or `polkit-gnome` |
 | A step failed | Click **Copy** above the log and paste it into an [issue](https://github.com/TheLinuxITGuy/Toolbox/issues) |
 
 - **Without sudo:** `make install-user` and `make uninstall-user` use `~/.local`
 - **Packagers:** `make install` honours `DESTDIR=` and `PREFIX=`
-- **Tests:** `make test`, or `cargo test -- --include-ignored` to include the Bibata download
+- **Tests:** `make test`, or `make test-all` to include the Bibata download. `make lint` checks the code
+- **Compiler:** `make` downloads Blood 0.0.26 and wgpu-native into `.toolchain` and checks their SHA-256 sums; `make distclean` removes them. Set `BLOOD=` and `CLANG=` to use your own
 
 </details>
 

@@ -1,0 +1,129 @@
+namespace toolbox
+
+fn sample() -> App {
+    let warnings: Vec<str> = []
+    let a = App { family: .Some(.Debian) }
+    a.apps = parse_catalog("Browsers,Firefox,firefox,,firefox,The fox\nBrowsers,Brave,,com.brave.Browser,,\nMedia,VLC,vlc,,vlc,\n", .Some(.Debian), mut warnings)
+    a.scan = .Some(SystemScan { native: ["vlc"], flatpak_available: true })
+    a
+}
+
+fn firefox(action: Action) -> Task { .Native { action, label: "Firefox", packages: ["firefox"] } }
+
+/// The window drawn for `a`, to click on.
+fn drawn(a: App) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(8192, 1180.0, 760.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, draw)
+    scene
+}
+
+test "a queued task is removed by queueing it again and replaced by its opposite" {
+    let a = sample()
+    a.toggle(firefox(.Install))
+    a.toggle(firefox(.Remove))
+    assert a.queue == [firefox(.Remove)]
+    a.toggle(.Clean { what: .Logs })
+    a.toggle(.UpgradeSystem)
+    assert a.queue == [Task.UpgradeSystem, firefox(.Remove), Task.Clean { what: .Logs }]
+    // Nothing moves past an update or a cleanup.
+    a.update(.Swap(0))
+    a.update(.Swap(1))
+    assert a.queue[0] == .UpgradeSystem
+    a.toggle(firefox(.Remove))
+    a.update(.Unqueue(0))
+    assert a.queue == [Task.Clean { what: .Logs }]
+}
+
+test "a run keeps what failed and what was added meanwhile" {
+    let a = sample()
+    a.toggle(firefox(.Install))
+    a.toggle(.Cursor { theme: "Breeze" })
+    a.update(.RunQueue)
+    assert a.running()
+    assert a.asks.any({ k => k is .Run { .. } })
+    // A task that is running can't be taken off, so this one is queued a second time.
+    a.toggle(.UpdateFlatpaks)
+    a.update(.Unqueue(0))
+    a.update(.ClearQueue)
+    assert a.queue.len() == 3
+    a.heard(.Step { index: 0, state: .Failed { why: "no" } })
+    a.heard(.Step { index: 1, state: .Done })
+    a.heard(.Step { index: 9, state: .Done })
+    a.heard(.Finished { cancelled: false })
+    // The process ending after its last word is not an error.
+    a.run_ended()
+    assert !a.running()
+    assert a.queue == [firefox(.Install), Task.UpdateFlatpaks]
+    assert a.log[a.log.len() - 1] == "── Finished: 1 succeeded, 1 failed ──"
+    a.update(.Dismiss)
+    assert a.run is .None
+}
+
+test "a run that dies is reported as stopped" {
+    let a = sample()
+    a.toggle(firefox(.Install))
+    a.update(.RunQueue)
+    a.run_ended()
+    assert !a.running()
+    assert a.queue.len() == 1
+    assert a.log[a.log.len() - 1].contains("stopped early")
+}
+
+test "cleanup is scanned when it is shown and when the scope changes" {
+    let a = sample()
+    a.rescan()
+    assert a.asks == [Ask.Scan]
+    a.asks = []
+    a.update(.Show(.Cleanup))
+    a.update(.Show(.Apps))
+    a.update(.Show(.Cleanup))
+    assert a.asks == [Ask.ScanCleanup]
+    a.update(.SetScope(.User))
+    assert a.asks == [Ask.ScanCleanup, Ask.ScanCleanup]
+}
+
+test "the log stays within its limit" {
+    let a = sample()
+    for i in 0..LOG_CAP + 5 { a.say("$i") }
+    assert a.log.len() <= LOG_CAP
+    assert a.log[a.log.len() - 1] == "${LOG_CAP + 4}"
+}
+
+test "long log lines are cut into rows" {
+    assert rows_of("abcdefgh", 3) == 3
+    assert row_of("abcdefgh", 3, 0) == "abc"
+    assert row_of("abcdefgh", 3, 2) == "gh"
+    assert rows_of("", 3) == 1
+    // Wide letters take two columns.
+    assert rows_of("日本語", 4) == 2
+    assert row_of("日本語", 4, 1) == "語"
+}
+
+test "every tab, menu and run state can be drawn" {
+    let a = sample()
+    a.logo = .Some(ui.ImageId.none())
+    a.cursors = [CursorTheme { name: "Breeze", label: "Breeze", installed: true, note: .None, preview: .None }]
+    a.cleanup = .Some([CleanupItem { kind: .Logs, bytes: .Some(5000), detail: "Old logs" }])
+    for i in 0..400u64 { a.say("line $i") }
+    let main = ui.key("root").child("page").child("main")
+    for tab in [Tab.Apps, Tab.Cursor, Tab.System, Tab.Cleanup] {
+        a.tab = tab
+        let scene = drawn(a)
+        let .Some(queue) = scene.rect_of(main.child("queue")) else { assert false; return }
+        assert queue.x + queue.w == 1180.0
+    }
+    for popup in [Popup.Scope, Popup.Colors] {
+        a.popup = .Some(popup)
+        let scene = drawn(a)
+        let .Some(panel) = scene.rect_of(ui.key("root").child("popup").child("place").child("panel")) else { assert false; return }
+        assert panel.y > 40.0 && panel.y + panel.h < 760.0
+    }
+    a.popup = .None
+    a.toggle(firefox(.Install))
+    a.update(.RunQueue)
+    a.heard(.Step { index: 0, state: .Failed { why: "no" } })
+    let scene = drawn(a)
+    assert scene.rect_of(main.child("queue").child("stop")) is .Some(_)
+}

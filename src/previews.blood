@@ -1,0 +1,34 @@
+/// Maintainer tool: writes the previews of the built-in cursor themes that ship in
+/// `assets/cursors/previews`, from a folder with those themes unpacked in it:
+/// `blood run toolbox.main -- --write-previews FOLDER`
+namespace toolbox
+
+pub const PREVIEWS_FLAG: str = "--write-previews"
+
+pub fn previews_main(args: Vec<str>) -> u8 needs { Host } {
+    if args.len() < 2 {
+        say("Which folder are the themes in?")
+        return 2
+    }
+    for b in builtins() {
+        let .Some(preview) = cursor_preview(join(args[1], b.name)) else {
+            say("${b.name}: no arrow pointer found")
+            return 1
+        }
+        let file = "assets/cursors/previews/${b.name}.png"
+        try {
+            let png = image.png_encode(image.Image { w: preview.width, h: preview.height, pixels: pixels(preview) })?
+            std.sys.Fs.write_atomic(file, png)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                say("$file: ${kind.message()}")
+                return 1
+            }
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                say("$file: could not be encoded")
+                return 1
+            }
+        }
+    }
+    0
+}

@@ -1,0 +1,187 @@
+/// The app catalog, `apps_config.csv`.
+namespace toolbox
+
+@derive(Eq, Show)
+pub struct AppEntry {
+    category: str
+    label: str
+    /// Native packages resolved for the detected distro (empty = none here).
+    native: Vec<str>
+    flatpak: Option<str>
+    exec: str
+    notes: str
+    /// Everything the search looks through, in lowercase.
+    haystack: str
+}
+
+/// `needle` must already be lowercase.
+pub fn AppEntry.matches(a: AppEntry, needle: str) -> bool {
+    needle.is_empty() || a.haystack.contains(needle)
+}
+
+/// A note from the list that shipped up to Toolbox 1.6. It is in many people's own copy of the list
+/// and no longer true, so it isn't shown.
+const OLD_BRAVE_NOTE: str = "Light privacy-focused browser (needs Brave's repo)"
+
+pub struct Catalog {
+    apps: Vec<AppEntry>
+    source: str
+    warnings: Vec<str>
+}
+
+pub fn user_config_path() -> str needs { std.sys.Env } {
+    join(join(config_home(), APP_ID), "apps_config.csv")
+}
+
+/// Loads `$LINUX_TOOLBOX_CONFIG`, else `~/.config/linux-toolbox/apps_config.csv`, which starts as
+/// a copy of the list that ships with Toolbox.
+pub fn load_catalog(fam: Option<Family>) -> Catalog needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let warnings: Vec<str> = []
+    let path = std.sys.Env.var("LINUX_TOOLBOX_CONFIG") ?? user_config_path()
+    let starter: Option<str> = if shipped_file("apps_config.csv", "apps_config.csv") is .Some(file) { read(file) } else { .None }
+    if !exists(path) && starter is .Some(text) {
+        try { write_file(path, text)? } catch {
+            e => warnings.push("Could not create $path: ${e.kind.message()}")
+        }
+    }
+    let source = path.clone()
+    let text = match read(path) {
+        .Some(text) => text.clone()
+        .None => {
+            warnings.push("Could not read $path; using the built-in list")
+            source = "built-in defaults"
+            if starter is .None { warnings.push("The built-in list is missing; reinstall Toolbox with `sudo make install`") }
+            starter ?? "Label\n"
+        }
+    }
+    let apps = parse_catalog(text, fam, mut warnings)
+    Catalog { apps, source, warnings }
+}
+
+/// The columns of the header row that Toolbox knows.
+struct Columns {
+    category: Option<u64>
+    label: Option<u64>
+    packages: Option<u64>
+    flatpak: Option<u64>
+    exec: Option<u64>
+    notes: Option<u64>
+}
+
+fn record_field(rec: csv.OwnedRecord, i: u64) -> str {
+    std.text.from_utf8_lossy(rec.field(i)).trim()
+}
+
+/// The trimmed field in a column; empty if the row or the file doesn't have it.
+fn field(rec: csv.OwnedRecord, column: Option<u64>) -> str {
+    if column is .Some(i) { if i < rec.len() { return record_field(rec, i) } }
+    ""
+}
+
+fn column(rec: csv.OwnedRecord, name: str) -> Option<u64> {
+    for i in 0..rec.len() {
+        if record_field(rec, i).eq_ignore_ascii_case(name) { return .Some(i) }
+    }
+    .None
+}
+
+/// Reads the next row and returns the line it starts on. Problems with the file itself end the list
+/// with a warning.
+fn next_row(mut rows: csv.StreamReader, mut rec: csv.OwnedRecord, mut warnings: Vec<str>) -> Option<u64> {
+    if !rows.skip_comments('#') { return .None }
+    try {
+        if rows.next_record(mut rec)? is .Row { row } {
+            // `row.line` is the line after the row, which may have line breaks between quotes.
+            let inside = 0u64
+            for b in rec.raw() { if b == '\n' { inside += 1 } }
+            .Some(row.line - 1 - inside)
+        } else { .None }
+    } catch {
+        e => {
+            warnings.push("apps_config.csv: $e")
+            .None
+        }
+    }
+}
+
+pub fn parse_catalog(text: str, fam: Option<Family>, mut warnings: Vec<str>) -> Vec<AppEntry> {
+    let apps: Vec<AppEntry> = []
+    let rows = csv.StreamReader.new(csv.Options.rfc4180())
+    rows.feed(text)
+    rows.feed("\n")
+    rows.finish()
+    let rec = csv.OwnedRecord.new()
+    let _ = next_row(mut rows, mut rec, mut warnings)
+    let cols = Columns {
+        category: column(rec, "Category")
+        label: column(rec, "Label")
+        packages: column(rec, "Package Name")
+        flatpak: column(rec, "Flatpak ID")
+        exec: column(rec, "Exec Name")
+        notes: column(rec, "Notes")
+    }
+    if cols.label is .None {
+        warnings.push("apps_config.csv: missing the required `Label` column")
+        return apps
+    }
+    while next_row(mut rows, mut rec, mut warnings) is .Some(line) {
+        let label = field(rec, cols.label)
+        if label.is_empty() { continue }
+        let packages = field(rec, cols.packages)
+        let flatpak = field(rec, cols.flatpak)
+        let names = packages.split_whitespace().map(strip_distro_prefix)
+        if !flatpak.is_empty() { names.push(flatpak.clone()) }
+        if names.find({ n => n != "-" && !valid_name(n) }) is .Some(bad) {
+            warnings.push("apps_config.csv line $line: invalid name ${std.text.fmt_quoted(bad)}; row skipped")
+            continue
+        }
+        if names.is_empty() {
+            warnings.push("apps_config.csv line $line: $label has no package or Flatpak ID")
+            continue
+        }
+        let native: Vec<str> = if fam is .Some(f) { resolve_packages(packages, f) } else { [] }
+        // A native-only app that isn't available on this distro.
+        if native.is_empty() && flatpak.is_empty() { continue }
+        let category = field(rec, cols.category)
+        if category.is_empty() { category = "Other" }
+        let notes = field(rec, cols.notes)
+        if notes == OLD_BRAVE_NOTE { notes = "" }
+        let exec = if fam is .Some(f) { std.text.join(resolve_packages(field(rec, cols.exec), f), " ") } else { "" }
+        apps.push(AppEntry {
+            haystack: "$label $category $notes".lower()
+            category
+            label
+            native
+            flatpak: if flatpak.is_empty() { .None } else { .Some(flatpak) }
+            exec
+            notes
+        })
+    }
+    apps.sort_by { (a: AppEntry, b: AppEntry) -> std.Ordering =>
+        a.category.lower().cmp(b.category.lower()).then(a.label.lower().cmp(b.label.lower()))
+    }
+    apps
+}
+
+fn strip_distro_prefix(token: str) -> str {
+    if cut(token, ":") is .Some((prefix, name)) {
+        if prefix == "arch" || prefix == "debian" || prefix == "fedora" || prefix == "nixos" { return name.clone() }
+    }
+    token.clone()
+}
+
+/// Tokens prefixed for this distro (`fedora:foo`) win over unprefixed ones; `fedora:-` means "no
+/// native package on Fedora".
+pub fn resolve_packages(spec: str, fam: Family) -> Vec<str> {
+    let mine: Vec<str> = []
+    let plain: Vec<str> = []
+    for token in spec.split_whitespace() {
+        if after(token, "${fam.key()}:") is .Some(name) {
+            mine.push(name.clone())
+        } else if strip_distro_prefix(token) == token {
+            plain.push(token.clone())
+        }
+    }
+    let chosen = if mine.is_empty() { plain } else { mine }
+    chosen.filter { p => p != "-" }
+}

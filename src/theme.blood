@@ -1,0 +1,300 @@
+/// Color themes, shared with TLIG Benchmark: the palettes, the saved choice and following the
+/// current Omarchy theme.
+namespace toolbox
+
+@derive(Copy, Eq, Show)
+pub enum Tint {
+    /// Colors from the current Omarchy theme, or Dark on other desktops.
+    System
+    Light
+    Dark
+    Green
+    Amber
+    Blue
+    Red
+    Purple
+    Mono
+}
+
+pub const TINTS: [Tint; 9] = [.System, .Light, .Dark, .Green, .Amber, .Blue, .Red, .Purple, .Mono]
+
+pub fn Tint.name(t: Tint) -> str {
+    match t {
+        .System => "Match system"
+        .Light => "Light"
+        .Dark => "Dark"
+        .Green => "Green"
+        .Amber => "Amber"
+        .Blue => "Blue"
+        .Red => "Red"
+        .Purple => "Purple"
+        .Mono => "Mono"
+    }
+}
+
+pub const MAX_SATURATION: u64 = 10
+/// Shows the palettes exactly as they were designed.
+const NORMAL_SATURATION: u64 = 7
+
+/// The color choice, saved in `~/.config/linux-toolbox/settings.conf`.
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    tint: Tint = .System
+    /// 0 (gray) to 10 (vivid).
+    saturation: u64 = NORMAL_SATURATION
+}
+
+fn settings_path() -> str needs { std.sys.Env } { join(join(config_home(), APP_ID), "settings.conf") }
+
+pub fn Settings.load() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    Settings.parse(read(settings_path()) ?? "")
+}
+
+/// A missing or bad value falls back to its default and keeps the other.
+pub fn Settings.parse(text: str) -> Settings {
+    let s = Settings {}
+    if setting(text, "colors") is .Some(name) {
+        for t in TINTS { if t.name() == name { s.tint = t } }
+    }
+    if parse_number(setting(text, "saturation") ?? "") is .Some(n) {
+        if n <= 255 { s.saturation = std.num.min(n, MAX_SATURATION) }
+    }
+    s
+}
+
+pub fn Settings.to_text(s: Settings) -> str {
+    "colors = ${s.tint.name()}\nsaturation = ${s.saturation}\n"
+}
+
+pub fn Settings.save(s: Settings) needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let path = settings_path()
+    try { write_file(path, s.to_text())? } catch { std.sys.IoError { kind, .. } => fail Failure { message: "Could not save $path: ${kind.message()}" } }
+}
+
+/// Looks up `key = value` in a settings file or a flat TOML file.
+fn setting(text: str, key: str) -> Option<str> {
+    for line in text.lines() {
+        if cut(line, "=") is .Some((k, v)) {
+            if k.trim() == key { return .Some(v.trim().trim_matches("\"").clone()) }
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub struct Palette {
+    dark: bool
+    bg: ui.Color
+    card: ui.Color
+    line: ui.Color
+    text: ui.Color
+    dim: ui.Color
+    accent: ui.Color
+    good: ui.Color
+    warn: ui.Color
+    bad: ui.Color
+}
+
+fn rgb(v: u32) -> ui.Color { ui.Color.from_rgb(v, 1.0) }
+
+pub fn dark_palette() -> Palette {
+    Palette {
+        dark: true
+        bg: rgb(0x0b0e13)
+        card: rgb(0x151a23)
+        line: rgb(0x283142)
+        text: rgb(0xe9eef6)
+        dim: rgb(0x94a1b5)
+        accent: rgb(0x5b9bff)
+        good: rgb(0x4ade80)
+        warn: rgb(0xfbbf24)
+        bad: rgb(0xf87171)
+    }
+}
+
+fn light_palette() -> Palette {
+    Palette {
+        dark: false
+        bg: rgb(0xf4f6f9)
+        card: rgb(0xffffff)
+        line: rgb(0xc9d1dd)
+        text: rgb(0x161b24)
+        dim: rgb(0x55617a)
+        accent: rgb(0x1f5fd1)
+        good: rgb(0x15803d)
+        warn: rgb(0x926200)
+        bad: rgb(0xc81e1e)
+    }
+}
+
+/// One phosphor color. States differ in brightness instead of hue.
+fn mono_palette(hue: f32, saturation: f32) -> Palette {
+    // The channels are linear, so dark values here are smaller than they look.
+    Palette {
+        dark: true
+        bg: from_hsv(hue, saturation * 0.9, 0.006)
+        card: from_hsv(hue, saturation * 0.9, 0.013)
+        line: from_hsv(hue, saturation * 0.8, 0.06)
+        text: from_hsv(hue, saturation * 0.25, 0.86)
+        dim: from_hsv(hue, saturation * 0.5, 0.36)
+        accent: from_hsv(hue, saturation * 0.9, 0.65)
+        good: from_hsv(hue, saturation * 0.9, 0.7)
+        warn: from_hsv(hue, saturation * 0.6, 0.85)
+        bad: from_hsv(hue, saturation * 0.2, 1.0)
+    }
+}
+
+pub fn Palette.new(s: Settings, system: Option<Palette>) -> Palette {
+    let p = match s.tint {
+        .System => system ?? dark_palette()
+        .Light => light_palette()
+        .Dark => dark_palette()
+        .Green => mono_palette(0.36, 0.75)
+        .Amber => mono_palette(0.11, 0.85)
+        .Blue => mono_palette(0.58, 0.72)
+        .Red => mono_palette(0.0, 0.75)
+        .Purple => mono_palette(0.77, 0.6)
+        .Mono => mono_palette(0.0, 0.0)
+    }
+    if s.saturation == NORMAL_SATURATION { return p }
+    let k = s.saturation.to_f32() / NORMAL_SATURATION.to_f32()
+    Palette {
+        dark: p.dark
+        bg: saturate(p.bg, k)
+        card: saturate(p.card, k)
+        line: saturate(p.line, k)
+        text: saturate(p.text, k)
+        dim: saturate(p.dim, k)
+        accent: saturate(p.accent, k)
+        good: saturate(p.good, k)
+        warn: saturate(p.warn, k)
+        bad: saturate(p.bad, k)
+    }
+}
+
+pub fn mix(a: ui.Color, b: ui.Color, t: f32) -> ui.Color { ui.Color.mix_srgb(a, b, t) }
+
+/// Behind text that can be typed in or that runs along, such as the log.
+pub fn Palette.well(p: Palette) -> ui.Color {
+    mix(p.bg, if p.dark { rgb(0x000000) } else { rgb(0xffffff) }, 0.4)
+}
+
+/// Behind whatever is chosen.
+pub fn Palette.chosen(p: Palette) -> ui.Color { mix(p.bg, p.accent, 0.38) }
+
+/// A button: `amount` is how far it stands out from the card.
+pub fn Palette.raised(p: Palette, amount: f32) -> ui.Color { mix(p.card, p.text, amount) }
+
+/// A color from hue, saturation and value, each from 0 to 1.
+fn from_hsv(h: f32, s: f32, v: f32) -> ui.Color {
+    let sector = h * 6.0
+    let whole = std.f32.floor(sector)
+    let f = sector - whole
+    let p = v * (1.0 - s)
+    let q = v * (1.0 - s * f)
+    let t = v * (1.0 - s * (1.0 - f))
+    let i = whole.to_u64() % 6
+    let (r, g, b) = match i {
+        0 => (v, t, p)
+        1 => (q, v, p)
+        2 => (p, v, t)
+        3 => (p, q, v)
+        4 => (t, p, v)
+        _ => (v, p, q)
+    }
+    ui.Color { r, g, b, a: 1.0 }
+}
+
+fn to_hsv(c: ui.Color) -> (f32, f32, f32) {
+    let most = std.f32.max(c.r, std.f32.max(c.g, c.b))
+    let range = most - std.f32.min(c.r, std.f32.min(c.g, c.b))
+    if range <= 0.0 { return (0.0, 0.0, most) }
+    let h = if most == c.r {
+        (c.g - c.b) / range + (if c.g < c.b { 6.0 } else { 0.0 })
+    } else if most == c.g {
+        (c.b - c.r) / range + 2.0
+    } else {
+        (c.r - c.g) / range + 4.0
+    }
+    (h / 6.0, range / most, most)
+}
+
+/// Scales the saturation and keeps the brightness, so text stays readable.
+fn saturate(c: ui.Color, k: f32) -> ui.Color {
+    let (h, s, v) = to_hsv(c)
+    let more = std.f32.min(s * k, 1.0)
+    let changed = luma(from_hsv(h, more, v))
+    let bright = if changed > 0.0 { std.f32.min(v * luma(c) / changed, 1.0) } else { v }
+    from_hsv(h, more, bright)
+}
+
+fn luma(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+pub fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let x = luma(a) + 0.05
+    let y = luma(b) + 0.05
+    if x > y { x / y } else { y / x }
+}
+
+// ---------------------------------------------------------------------------
+// Omarchy
+// ---------------------------------------------------------------------------
+
+/// The current Omarchy theme file, or nothing on other desktops.
+pub fn omarchy_theme() -> str needs { std.sys.Env, std.sys.Fs } {
+    for dir in [xdg_dir("XDG_STATE_HOME", ".local/state"), config_home()] {
+        if read(join(dir, "omarchy/current/theme/colors.toml")) is .Some(text) { return text.clone() }
+    }
+    ""
+}
+
+fn theme_color(text: str, key: str) -> Option<ui.Color> {
+    let .Some(value) = setting(text, key) else { return .None }
+    let .Some(hex) = after(value, "#") else { return .None }
+    if hex.len != 6 { return .None }
+    let bytes: [u8] = hex
+    let v: u32 = 0
+    for b in bytes {
+        let digit = if b >= '0' && b <= '9' { b - '0' }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { return .None }
+        v = v * 16 + digit.to_u32()
+    }
+    .Some(rgb(v))
+}
+
+/// The first of these theme colors that can be read, or `or`. Themes reuse colors freely; a state
+/// must still stand out from the background.
+fn pick(text: str, keys: [str], bg: ui.Color, fg: ui.Color, or: ui.Color) -> ui.Color {
+    for key in keys {
+        if theme_color(text, key) is .Some(found) {
+            if contrast(found, bg) < 3.0 { continue }
+            // Themes pick these for large blocks of color; here they are also text.
+            let c = found
+            for _ in 0..12 { if contrast(c, bg) < 5.0 { c = mix(c, fg, 0.1) } }
+            return c
+        }
+    }
+    or
+}
+
+/// Builds a palette from an Omarchy `colors.toml`.
+pub fn omarchy_palette(text: str) -> Option<Palette> {
+    let .Some(bg) = theme_color(text, "background") else { return .None }
+    let .Some(fg) = theme_color(text, "foreground") else { return .None }
+    let dark = luma(bg) < luma(fg)
+    let base = if dark { dark_palette() } else { light_palette() }
+    .Some(Palette {
+        dark
+        bg
+        card: theme_color(text, "lighter_background") ?? mix(bg, fg, 0.05)
+        line: mix(bg, fg, 0.2)
+        text: fg
+        dim: mix(bg, fg, 0.68)
+        accent: pick(text, ["accent", "blue", "color4"], bg, fg, base.accent)
+        good: pick(text, ["green", "bright_green", "color2"], bg, fg, base.good)
+        warn: pick(text, ["yellow", "color3"], bg, fg, base.warn)
+        bad: pick(text, ["red", "bright_red", "color1"], bg, fg, base.bad)
+    })
+}

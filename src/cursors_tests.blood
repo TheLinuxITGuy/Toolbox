@@ -1,0 +1,147 @@
+namespace toolbox
+
+test "ini editing preserves other keys" {
+    provide { std.sys.MemFs } {
+        write_file("/t/settings.ini", "[Settings]\ngtk-theme-name=Adwaita\ngtk-cursor-theme-name=old\n[Other]\nx=1\n")?
+        set_ini_key("/t/settings.ini", "Settings", false, "gtk-cursor-theme-name", "Bibata-Modern-Ice")?
+        assert read("/t/settings.ini") == .Some("[Settings]\ngtk-theme-name=Adwaita\ngtk-cursor-theme-name=Bibata-Modern-Ice\n[Other]\nx=1\n")
+    }
+}
+
+/// Cinnamon's lowercase header is reused, and files that already got a second section from older
+/// Toolbox versions end up consistent.
+test "ini section case is ignored on request" {
+    provide { std.sys.MemFs } {
+        for (old, any_case, expected) in [
+            ("[icon theme]\nInherits=Old\n", true, "[icon theme]\nInherits=Breeze\n"),
+            (
+                "[icon theme]\nInherits=Old\n\n[Icon Theme]\nInherits=Older\n",
+                true,
+                "[icon theme]\nInherits=Breeze\n\n[Icon Theme]\nInherits=Breeze\n",
+            ),
+            (
+                "[icon theme]\nInherits=Old\n",
+                false,
+                "[icon theme]\nInherits=Old\n\n[Icon Theme]\nInherits=Breeze\n",
+            ),
+        ] {
+            write_file("/t/index.theme", old)?
+            set_ini_key("/t/index.theme", "Icon Theme", any_case, "Inherits", "Breeze")?
+            assert read("/t/index.theme") == .Some(expected.clone())
+        }
+    }
+}
+
+test "files keep their permissions and new ones are readable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("toolbox-mode")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("sub/file.nix")?
+        write_file(path, "one")?
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o644
+        assert run_quiet(["chmod", "600", path.clone()])
+        write_file(path, "two")?
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert read(path) == .Some("two")
+        assert names_in(tmp.join("sub")?) == .Some(["file.nix"])
+    }
+}
+
+test "links themes where xcursor looks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("toolbox-link")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let installed = join(root, "data/icons/Breeze")
+        let dot_icons = join(root, ".icons")
+        let link = join(dot_icons, "Breeze")
+        std.sys.Fs.make_dir_all(join(installed, "cursors"))?
+
+        // Created once (along with ~/.icons), then left alone.
+        assert link_for_xcursor("Breeze", installed, dot_icons)? == .Some(link.clone())
+        assert std.sys.Fs.read_link(link)? == installed
+        assert link_for_xcursor("Breeze", installed, dot_icons)? == .None
+
+        // Themes libXcursor already finds need no link.
+        for dir in [dot_icons.clone(), "/usr/share/icons"] {
+            assert link_for_xcursor("Other", join(dir, "Other"), dot_icons)? == .None
+        }
+        assert !taken(join(dot_icons, "Other"))
+
+        // A real theme of the same name is used as is.
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.make_dir_all(join(link, "cursors"))?
+        assert link_for_xcursor("Breeze", installed, dot_icons)? == .None
+        assert !is_symlink(link)
+
+        // Anything else in the way is reported, not replaced.
+        discard(join(link, "cursors"))
+        assert (try link_for_xcursor("Breeze", installed, dot_icons)) is .Err(_)
+        discard(link)
+        std.sys.Fs.symlink(join(root, "missing"), link)?
+        assert (try link_for_xcursor("Breeze", installed, dot_icons)) is .Err(_)
+        assert std.sys.Fs.read_link(link)? == join(root, "missing")
+    }
+}
+
+/// Whether any pixel of a preview is fully opaque.
+fn shows_something(p: CursorImage) -> bool {
+    p.rgba.len == p.width.to_u64() * p.height.to_u64() * 8 && p.rgba.contains("ffffffff")
+}
+
+/// The bundled Breeze archive passes the safety checks and installs offline.
+test "installs bundled breeze" {
+    provide { Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("toolbox-breeze")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let icons = tmp.join("icons")?
+        install_cursor_archive("Breeze", "assets/cursors/Breeze.tar.xz", icons)?
+        assert exists(join(icons, "Breeze/cursors/left_ptr"))
+        assert exists(join(icons, "Breeze/index.theme"))
+        assert !taken(join(icons, ".Breeze.staging"))
+        let .Some(preview) = cursor_preview(join(icons, "Breeze")) else { assert false; return }
+        assert preview.width == 48 && preview.height == 48
+        assert shows_something(preview)
+    }
+}
+
+test "unsafe archives are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("toolbox-unsafe")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all(join(dir, "T/cursors"))?
+        write_file(join(dir, "other"), "x")?
+        let pack = join(dir, "a.tar.xz")
+        assert run_quiet(["tar", "-cJf", pack.clone(), "-C", dir.clone(), "T"])
+        verify_archive("T", pack)?
+        assert run_quiet(["tar", "-cJf", pack.clone(), "-C", dir.clone(), "T", "other"])
+        assert (try verify_archive("T", pack)) is .Err(_)
+        std.sys.Fs.symlink("../../etc", join(dir, "T/cursors/out"))?
+        assert run_quiet(["tar", "-cJf", pack.clone(), "-C", dir.clone(), "T"])
+        assert (try verify_archive("T", pack)) is .Err(_)
+    }
+}
+
+test "builtin previews are shipped" {
+    provide { std.sys.Host } {
+        for c in builtins() {
+            let .Some(preview) = bundled_preview(c.name) else { assert false; return }
+            assert shows_something(preview)
+        }
+    }
+}
+
+/// Downloads and unpacks a real Bibata archive: `blood test --tag network`.
+@tag("network")
+test "downloads and unpacks bibata" {
+    provide { Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("toolbox-bibata")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let name = "Bibata-Modern-Ice"
+        let archive = download_cursor(name, "$BIBATA_RELEASE/$name.tar.xz", tmp.join("cache")?)?
+        let icons = tmp.join("icons")?
+        install_cursor_archive(name, archive, icons)?
+        assert exists(join(icons, "$name/cursors/left_ptr"))
+    }
+}

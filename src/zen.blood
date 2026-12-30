@@ -1,0 +1,45 @@
+/// Zen from its makers' own install script, next to the Flatpak. The script puts Zen into the home
+/// folder, where Zen keeps itself up to date, so it runs as the user and never as root.
+namespace toolbox
+
+/// The list entry that also offers the script.
+pub const ZEN_FLATPAK: str = "app.zen_browser.zen"
+
+/// It is downloaded completely before it runs, so a failed download is a failed step; in
+/// `curl ... | bash` it would look like a success.
+const ZEN_INSTALL: str = "script=$$(curl -fsSL https://github.com/zen-browser/updates-server/raw/refs/heads/main/install.sh) && bash -c \"$$script\""
+
+/// Where the script puts the program, and what it adds so the program is found.
+fn zen_folder() -> str needs { std.sys.Env } { join(home(), ".tarball-installations/zen") }
+fn zen_links() -> Vec<str> needs { std.sys.Env } {
+    [join(home(), ".local/bin/zen"), join(home(), ".local/share/applications/zen.desktop")]
+}
+
+/// The program that the script installed, if it is there.
+pub fn zen_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let program = join(zen_folder(), "zen")
+    if is_file(program) { .Some(program) } else { .None }
+}
+
+pub fn zen_install() needs { Host } fails { Failure } {
+    // The script makes folders only one level deep, and a new account may not have `~/.local`.
+    let share = join(home(), ".local/share")
+    try { std.sys.Fs.make_dir_all(share)? } catch { e => fail Failure.io("cannot create $share", e) }
+    run_streamed(["sh", "-c", ZEN_INSTALL])?
+    if zen_program() is .None { fail Failure { message: "the script finished, but Zen isn't in ${zen_folder()}" } }
+}
+
+/// Takes away what the script installed. The script can't do that itself. Bookmarks and settings
+/// are kept in `~/.zen` and stay.
+pub fn zen_remove() needs { Host } fails { Failure } {
+    for path in zen_links() {
+        // Something else may be called `zen` too.
+        if (read(path) ?? "").contains(".tarball-installations/zen/") { zen_delete(path)? }
+    }
+    if taken(zen_folder()) { zen_delete(zen_folder())? }
+}
+
+fn zen_delete(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    try { std.sys.Fs.remove_tree(path)? } catch { e => fail Failure.io("cannot remove $path", e) }
+    log("Removed $path")
+}

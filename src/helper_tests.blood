@@ -1,0 +1,8 @@
+namespace toolbox
+
+test "only Brave Origin is installed by a script" {
+    assert has_own_script(.Debian, "brave-origin")
+    assert has_own_script(.Fedora, "brave-origin")
+    assert !has_own_script(.Arch, "brave-origin")
+    assert !has_own_script(.Debian, "firefox")
+}

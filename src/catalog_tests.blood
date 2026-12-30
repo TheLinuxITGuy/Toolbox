@@ -1,0 +1,61 @@
+namespace toolbox
+
+test "os release picks the family" {
+    assert Family.from_os_release("NAME=x\nID=arch\n") == .Some(.Arch)
+    assert Family.from_os_release("ID=\"bazzite\"\nID_LIKE=\"fedora\"\n") == .Some(.Fedora)
+    assert Family.from_os_release("ID='neon'\nID_LIKE=\"ubuntu debian\"\n") == .Some(.Debian)
+    assert Family.from_os_release("ID=gentoo\n") == .None
+}
+
+test "package overrides" {
+    assert resolve_packages("firefox", .Arch) == ["firefox"]
+    let spec = "foo arch:foo-git fedora:-"
+    assert resolve_packages(spec, .Arch) == ["foo-git"]
+    assert resolve_packages(spec, .Debian) == ["foo"]
+    assert resolve_packages(spec, .Fedora).is_empty()
+    let spec = "steam nixos:programs.steam"
+    assert resolve_packages(spec, .Arch) == ["steam"]
+    assert resolve_packages(spec, .NixOS) == ["programs.steam"]
+}
+
+fn telegram_command(text: str, fam: Family) -> str {
+    let quiet: Vec<str> = []
+    let apps = parse_catalog(text, .Some(fam), mut quiet)
+    if apps.find({ a => a.label == "Telegram" }) is .Some(app) { app.exec.clone() } else { "" }
+}
+
+test "starter csv parses cleanly" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("apps_config.csv")?
+        let warnings: Vec<str> = []
+        let apps = parse_catalog(text, .Some(.Debian), mut warnings)
+        assert warnings.is_empty()
+        assert apps.any({ a => a.label == "Firefox" })
+        assert telegram_command(text, .Debian) == "telegram-desktop"
+        assert telegram_command(text, .NixOS) == "Telegram"
+    }
+}
+
+test "bad rows are reported with their line" {
+    let text = "# note\nlabel, Package Name ,Flatpak ID\nGood, good ,\n\n# more, notes\nBad,a;b,\nNone,,\n\"Two, words\",x y,org.x.Y\nLast,only,\"z\"\n"
+    let warnings: Vec<str> = []
+    let apps = parse_catalog(text, .Some(.Arch), mut warnings)
+    assert apps.map({ a => a.label.clone() }) == ["Good", "Last", "Two, words"]
+    assert apps[2].native == ["x", "y"]
+    assert apps[2].flatpak == .Some("org.x.Y")
+    assert apps[0].category == "Other"
+    assert warnings == [
+        "apps_config.csv line 6: invalid name \"a;b\"; row skipped",
+        "apps_config.csv line 7: None has no package or Flatpak ID",
+    ]
+    let missing: Vec<str> = []
+    assert parse_catalog("Name\nx\n", .Some(.Arch), mut missing).is_empty()
+    assert missing.len() == 1
+}
+
+test "the outdated Brave Origin note is hidden" {
+    let quiet: Vec<str> = []
+    let text = "Label,Package Name,Notes\nBrave Origin,brave-origin,Light privacy-focused browser (needs Brave's repo)\nOther,other,Mine\n"
+    let apps = parse_catalog(text, .Some(.Debian), mut quiet)
+    assert apps.map({ a => a.notes.clone() }) == ["", "Mine"]
+}

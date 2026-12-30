@@ -1,0 +1,19 @@
+/// The Linux IT Guy Toolbox. The program starts itself again for work that takes time, so that the
+/// window never waits: `--scan`, `--scan-cleanup` and `--run` as the user, and
+/// `--privileged-helper` as root through `pkexec`.
+namespace toolbox
+
+pub fn main() -> u8 needs { Host } {
+    let args = std.os.args()
+    let mode = if args.is_empty() { "" } else { args[0].clone() }
+    if mode == HELPER_FLAG { return helper_main() }
+    if mode == RUN_FLAG { return run_main() }
+    if mode == SCAN_FLAG { return scan_main(Family.detect()) }
+    if mode == CLEANUP_FLAG {
+        let scope: FlatpakScope = if args.contains("--user") { .User } else { .System }
+        Event.send(.Cleanup { items: scan_cleanup(Family.detect(), scope) })
+        return 0
+    }
+    if mode == PREVIEWS_FLAG { return previews_main(args) }
+    provide { ui.WindowHost } { window_main() }
+}

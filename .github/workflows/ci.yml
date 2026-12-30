@@ -8,49 +8,109 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  rust:
-    name: fmt, clippy, test, audit
-    runs-on: ubuntu-latest
+  blood:
+    name: check, lint, test, build
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install GUI build dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxkbcommon-dev \
-            libssl-dev \
-            pkg-config
+            clang-19 lld-19 unzip shellcheck xvfb xauth \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libvulkan1 mesa-vulkan-drivers
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: shellcheck
+        run: shellcheck install.sh scripts/*.sh
 
-      - name: rustfmt
-        run: cargo fmt --check
+      - name: Check and lint
+        run: make lint
 
-      - name: clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Test
+        run: make test-all
 
-      - name: test
-        run: cargo test --all-targets
+      - name: Build
+        run: make
 
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
+      - name: Open the window
+        run: |
+          status=0
+          timeout 10 xvfb-run -a build/linux-toolbox || status=$?
+          # 124: still open when the time was up.
+          test "$status" = 124
 
-      - name: cargo audit
-        run: cargo audit
+  installer:
+    name: install.sh (${{ matrix.distro }})
+    # It downloads the branch from this repository, which a fork's branch isn't in.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: Arch
+            image: archlinux:latest
+            prepare: pacman -Syu --noconfirm sudo
+          - distro: Debian 12
+            image: debian:12
+            prepare: apt-get update && apt-get install -y sudo
+          - distro: Debian 13
+            image: debian:13
+            prepare: apt-get update && apt-get install -y sudo
+          - distro: Fedora
+            image: fedora:latest
+            prepare: dnf install -y sudo
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Make a normal user
+        run: |
+          ${{ matrix.prepare }}
+          useradd -m tester
+          echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester
+
+      - name: Run the installer
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          cp install.sh /tmp/install.sh
+          chmod 755 /tmp/install.sh
+          sudo -H -u tester env TOOLBOX_BRANCH="$BRANCH" TOOLBOX_NO_LAUNCH=1 bash /tmp/install.sh
+
+      - name: Start what was installed
+        run: |
+          test -f /usr/share/applications/linux-toolbox.desktop || test -f /usr/local/share/applications/linux-toolbox.desktop
+          sudo -H -u tester /usr/local/bin/linux-toolbox --scan | grep -q '"Scanned"'
+
+      - name: Install Brave Origin with Brave's script
+        if: matrix.distro != 'Arch'
+        run: |
+          # The helper answers on its output; its own exit status is always 0.
+          echo 'install brave-origin' | /usr/local/bin/linux-toolbox --privileged-helper | tee /tmp/brave.log
+          grep -q 'TOOLBOX-STEP-DONE ok' /tmp/brave.log
+          command -v brave-origin
+
+      - name: Install and remove Zen with its own script
+        run: |
+          zen() {
+            printf '%s\ngo\n' "{\"tasks\":[{\"Zen\":{\"action\":\"$1\"}}],\"family\":null,\"scope\":\"System\"}" |
+              sudo -H -u tester /usr/local/bin/linux-toolbox --run | tee /tmp/zen.log
+            grep -q '"Done"' /tmp/zen.log
+          }
+          zen Install
+          test -x /home/tester/.tarball-installations/zen/zen
+          test -f /home/tester/.local/share/applications/zen.desktop
+          zen Remove
+          test ! -e /home/tester/.tarball-installations/zen
+          test ! -e /home/tester/.local/bin/zen
+          test ! -e /home/tester/.local/share/applications/zen.desktop
 
   nix:
     name: nix build

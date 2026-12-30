@@ -1,0 +1,46 @@
+namespace toolbox
+
+test "verbs round trip" {
+    for kind in CLEANUPS { assert Cleanup.from_verb(kind.verb()) == .Some(kind) }
+    assert Cleanup.from_verb("install") == .None
+}
+
+test "rows fit the distro" {
+    assert !Cleanup.PackageCache.applies_to(.Some(.NixOS))
+    assert !Cleanup.NixStore.applies_to(.Some(.Arch))
+    assert CLEANUPS.to_vec().filter({ c => c.applies_to(.None) }) == [.FlatpakRuntimes, .Logs]
+    assert (try package_cache_argv(.NixOS, false)) is .Err(_)
+    assert package_cache_argv(.Fedora, true)?[0] == "rpm-ostree"
+}
+
+test "pacman cache names" {
+    assert cached_package("gcc-libs-1:15.1.1-2-x86_64.pkg.tar.zst") == .Some("gcc-libs-1:15.1.1-2")
+    assert cached_package("vlc-3.0-1-x86_64.pkg.tar.zst.sig") == .None
+    assert cached_package("download-abc") == .None
+}
+
+test "flatpak preview" {
+    let text = "\n\n 1.\t   \torg.gnome.Platform\t50\tr\n 2.\t   \torg.x.Codecs\t25.08-extra\tr\n\nProceed with these changes to the user installation? [Y/n]: n\n"
+    assert unused_runtimes(text) == ["org.gnome.Platform//50", "org.x.Codecs//25.08-extra"]
+    assert unused_runtimes("Nothing unused to uninstall\n").is_empty()
+}
+
+test "measures only wanted files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("toolbox-cleanup")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path()
+        assert disk_usage(join(dir, "missing"), { _, _ => true }) == .Some(0)
+        write_file(join(dir, "sub/a.deb"), "x".repeat(20_000))?
+        write_file(join(dir, "lock"), "x".repeat(90_000))?
+        std.sys.Fs.symlink("/", join(dir, "sub/root.deb"))?
+        let debs = disk_usage(dir, { name, _ => name.ends_with(".deb") }) ?? 0
+        assert debs >= 20_000 && debs < 60_000
+    }
+}
+
+test "sizes are readable" {
+    assert human(0) == "0 kB"
+    assert human(43_712_512) == "44 MB"
+    assert human(4_150_000_000) == "4.2 GB"
+}

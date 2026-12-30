@@ -1,0 +1,17 @@
+namespace toolbox
+
+test "names are validated" {
+    assert valid_name("com.brave.Browser")
+    assert valid_name("libstdc++6:i386")
+    assert !valid_name("--force")
+    assert !valid_name("a;rm")
+    assert !valid_name("a b")
+    assert !valid_name("")
+}
+
+test "clean line strips escapes and progress" {
+    assert clean_line("10%\r50%\r\x1b[32mdone\x1b[0m\n") == "done"
+}
+
+/// The real computer, but with standard input and output kept for the test to look at.
+bundle Quiet = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture }

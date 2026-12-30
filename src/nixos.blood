@@ -1,0 +1,608 @@
+/// NixOS support. Packages there are declared in a configuration instead of being installed one by
+/// one, so Toolbox keeps its own small module, `/etc/nixos/linux-toolbox.nix`, imports it from
+/// `configuration.nix` and applies it with `nixos-rebuild`.
+///
+/// The system is always built before it is activated. If that build fails, the files are put back
+/// as they were. Everything that writes runs as root in the `pkexec` helper; the window only reads.
+namespace toolbox
+
+const CONFIG_DIR: str = "/etc/nixos"
+const MODULE: str = "linux-toolbox.nix"
+const BACKUP: str = "configuration.nix.before-toolbox"
+/// Catalog names starting with this switch on a NixOS module (`programs.steam`) instead of adding a
+/// package.
+const PROGRAMS: str = "programs."
+/// Set by Toolbox itself when a Flatpak task needs it, never by the catalog.
+const FLATPAK: str = "services.flatpak"
+const HEADER: str = "# Written by TLIG Toolbox. It replaces this file when you install or remove\n# apps, so put your own settings in configuration.nix instead.\n{ pkgs, ... }:\n\n{\n"
+/// What NixOS itself uses; `pkexec` may start the helper without it.
+const NIX_PATH: str = "nixpkgs=/nix/var/nix/profiles/per-user/root/channels/nixos:nixos-config=/etc/nixos/configuration.nix:/nix/var/nix/profiles/per-user/root/channels"
+
+/// `names` in order, each one once.
+fn sorted(names: Vec<str>) -> Vec<str> {
+    let all = names.clone()
+    all.sort()
+    all.dedup()
+    all
+}
+
+// ---------------------------------------------------------------------------
+// Read by the window
+// ---------------------------------------------------------------------------
+
+/// Why Toolbox can't manage this system's packages, if it can't.
+pub fn nixos_unmanageable() -> Option<str> needs { std.sys.Fs } { unmanageable_in(CONFIG_DIR) }
+
+fn unmanageable_in(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if exists(join(dir, "flake.nix")) || exists(join(dir, "system.nix")) {
+        .Some("This system is built from a flake or system.nix, which Toolbox can't edit. Flatpaks and cursors still work.")
+    } else if !exists(join(dir, "configuration.nix")) {
+        .Some("There is no /etc/nixos/configuration.nix for Toolbox to add apps to. Flatpaks and cursors still work.")
+    } else {
+        .None
+    }
+}
+
+/// What to tell the user when `pkexec` can't work: NixOS only gives it root rights when the desktop
+/// or the configuration asks for that.
+pub fn pkexec_hint() -> Option<str> needs { std.sys.Fs } {
+    if exists("/run/wrappers/bin/pkexec") { return .None }
+    .Some("⚠ pkexec isn't set up on this system. Add `security.polkit.enable = true;` and `security.polkit.enablePkexecWrapper = true;` to configuration.nix, run `sudo nixos-rebuild switch` and try again.")
+}
+
+/// COSMIC's password prompt registers with polkit only when it starts, but a rebuild that changes
+/// the installed packages restarts polkit. From then on no app can ask for a password until the
+/// next login. Restarts the prompt if it is older than polkit (cosmic-session starts it again) and
+/// waits until it is back. Returns whether that was needed.
+pub fn revive_password_prompt() -> bool needs { Host } {
+    let prompt = started(["--user", "cosmic-osd.scope"])
+    // Not COSMIC.
+    if prompt == 0 { return false }
+    if started(["polkit.service"]) < prompt { return false }
+    if !run_quiet(["systemctl", "--user", "kill", "cosmic-osd.scope"]) { return false }
+    for _ in 0..50 {
+        std.sys.Clock.sleep(std.time.millis(100))
+        if started(["--user", "cosmic-osd.scope"]) > prompt {
+            // It is running, but needs a moment to register.
+            std.sys.Clock.sleep(std.time.seconds(1))
+            break
+        }
+    }
+    true
+}
+
+/// When a running systemd unit was started, in microseconds since boot; 0 if it isn't running.
+fn started(unit: [str]) -> u64 needs { std.sys.Env, std.sys.Process } {
+    let show = with_args(["systemctl", "show", "--value", "-p", "ActiveEnterTimestampMonotonic"], unit)
+    parse_number((capture(show) ?? "").trim()) ?? 0
+}
+
+/// Packages and modules that Toolbox added, which it can therefore remove.
+pub fn nixos_managed() -> Vec<str> needs { std.sys.Fs } {
+    if read(join(CONFIG_DIR, MODULE)) is .Some(text) { parse_module(text) ?? [] } else { [] }
+}
+
+/// Commands provided by the system configuration, Home Manager or a user profile. Shows which apps
+/// are there without Toolbox having added them.
+pub fn nixos_commands() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let user = std.sys.Env.var("USER") ?? ""
+    let found: Vec<str> = []
+    for dir in [
+        "/run/current-system/sw/bin",
+        "/etc/profiles/per-user/$user/bin",
+        join(home(), ".nix-profile/bin"),
+        join(home(), ".local/state/nix/profile/bin"),
+    ] {
+        found.append_move(names_in(dir) ?? [])
+    }
+    sorted(found)
+}
+
+// ---------------------------------------------------------------------------
+// Run by the privileged helper
+// ---------------------------------------------------------------------------
+
+/// How the set of names Toolbox manages is to change.
+enum Edit {
+    Add { names: Vec<str> }
+    Remove { names: Vec<str> }
+}
+
+fn Edit.apply(e: Edit, names: Vec<str>) -> Vec<str> fails { Failure } {
+    match e {
+        .Add { names: more } => {
+            let all = names.clone()
+            all.append_cloned(more)
+            sorted(all)
+        }
+        .Remove { names: less } => {
+            if less.find({ n => !names.contains(n) }) is .Some(foreign) {
+                fail Failure { message: "Toolbox didn't add $foreign; remove it from your own NixOS configuration" }
+            }
+            names.filter { n => !less.contains(n) }
+        }
+    }
+}
+
+pub fn nixos_install(names: Vec<str>) needs { Host } fails { Failure } {
+    if names.find({ n => !valid_attr(n) }) is .Some(bad) {
+        fail Failure { message: "${std.text.fmt_quoted(bad)} is not a nixpkgs package name" }
+    }
+    change(CONFIG_DIR, Edit.Add { names: names.clone() }) { action => try rebuild(action) }?
+}
+
+pub fn nixos_remove(names: Vec<str>) needs { Host } fails { Failure } {
+    change(CONFIG_DIR, Edit.Remove { names: names.clone() }) { action => try rebuild(action) }?
+}
+
+pub fn nixos_enable_flatpak() needs { Host } fails { Failure } {
+    change(CONFIG_DIR, Edit.Add { names: [FLATPAK] }) { action => try rebuild(action) }?
+    say("Log out and back in once so Flatpak apps show up in your app menu.")
+}
+
+/// Updates the channel and rebuilds, going back to the old channel if the new one doesn't build.
+pub fn nixos_upgrade() needs { Host } fails { Failure } {
+    if nixos_unmanageable() is .Some(why) { fail Failure { message: why.clone() } }
+    run_nix(["nix-channel", "--update"], "")?
+    if (try rebuild("build")) is .Err(e) {
+        if (try run_nix(["nix-channel", "--rollback"], "")) is .Err(undo) {
+            fail Failure { message: "the update doesn't build ($e) and the channel wasn't put back: $undo" }
+        }
+        fail Failure { message: "the update doesn't build, so nothing was changed: $e" }
+    }
+    rebuild("switch")?
+}
+
+fn read_config(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot read $path: ${kind.message()}" }
+        std.Malformed { .. } => fail Failure { message: "cannot read $path: it isn't UTF-8 text" }
+    }
+}
+
+fn write_config(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
+    try { write_file(path, text)? } catch { e => fail Failure.io("cannot write $path", e) }
+}
+
+/// The two files a change touches, as they were before it.
+struct Before {
+    module: str
+    config: str
+    old_module: Option<str>
+    old_config: str
+    /// Whether `configuration.nix` gets a new import line.
+    adds_import: bool
+}
+
+/// Puts both files back.
+fn Before.restore(b: Before) needs { std.sys.Fs } fails { Failure } {
+    // The import goes first: without its file nothing would evaluate.
+    let config_back: Result<(), Failure> = if b.adds_import { try write_config(b.config, b.old_config) } else { .Ok(()) }
+    if b.old_module is .Some(text) {
+        write_config(b.module, text)?
+    } else if taken(b.module) {
+        try { std.sys.Fs.remove(b.module)? } catch { e => fail Failure.io("cannot remove ${b.module}", e) }
+    }
+    config_back?
+}
+
+/// Edits the set of names Toolbox manages, then builds and activates it. `rebuild` gets `build`
+/// first and `switch` second.
+fn change(dir: str, edit: Edit, rebuild: |str| -> Result<(), Failure>) needs { Host } fails { Failure } {
+    if unmanageable_in(dir) is .Some(why) { fail Failure { message: why.clone() } }
+    let module = join(dir, MODULE)
+    let config = join(dir, "configuration.nix")
+
+    let old_module: Option<str> = if taken(module) { .Some(read_config(module)?) } else { .None }
+    let names = match old_module {
+        .Some(text) => match parse_module(text) {
+            .Some(names) => names.clone()
+            .None => fail Failure { message: "$module was edited by hand and Toolbox won't overwrite it. Move your changes to configuration.nix and delete that file" }
+        }
+        .None => []
+    }
+    let names = edit.apply(names)?
+
+    let old_config = read_config(config)?
+    let new_config: Option<str> = .None
+    if !imports_module(old_config) {
+        let manual = "Add ./$MODULE to the imports in $config yourself, then try again"
+        if is_symlink(config) { fail Failure { message: "$config is a symlink. $manual" } }
+        new_config = add_import(old_config)
+        if new_config is .None {
+            fail Failure { message: "couldn't find one clear imports list to extend. $manual" }
+        }
+    }
+
+    let before = Before { module, config, old_module, old_config, adds_import: new_config is .Some(_) }
+    let built = try {
+        write_config(before.module, render_module(names))?
+        if new_config is .Some(text) {
+            let backup = join(dir, BACKUP)
+            if !taken(backup) {
+                try { let _ = std.sys.Fs.copy_file(before.config, backup)? } catch { e => fail Failure.io("cannot write $backup", e) }
+            }
+            write_config(before.config, text)?
+            say("Added ./$MODULE to the imports in ${before.config} (the original is in $BACKUP)")
+        }
+        rebuild("build")?
+    }
+    if built is .Err(e) {
+        if (try before.restore()) is .Err(undo) {
+            fail Failure { message: "$e. Putting your configuration back also failed: $undo" }
+        }
+        fail Failure { message: "$e. Your configuration was put back as it was" }
+    }
+    // From here on the system may already be running the new configuration, so the files stay even
+    // when a service fails to restart.
+    rebuild("switch")?
+}
+
+fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
+}
+
+fn rebuild(action: str) needs { Host } fails { Failure } {
+    // `build` leaves a `result` link in the current directory.
+    let dir = "/run/linux-toolbox-${std.sys.Process.pid()}"
+    try { std.sys.Fs.create_dir(dir)? } catch { e => fail Failure.io("cannot create $dir", e) }
+    defer discard(dir)
+    run_nix(["nixos-rebuild", action.clone()], dir)?
+}
+
+fn run_nix(argv: Vec<str>, dir: str) needs { Host } fails { Failure } {
+    say("# ${std.text.join(argv, " ")}")
+    let env: Vec<(str, str)> = if std.sys.Env.var_non_empty("NIX_PATH") is .None { [("NIX_PATH", NIX_PATH)] } else { [] }
+    (Run { argv: argv.clone(), env, dir: dir.clone() }).inherit()?
+}
+
+// ---------------------------------------------------------------------------
+// Cleanup: old generations and the Nix store
+// ---------------------------------------------------------------------------
+
+const PROFILE: str = "/nix/var/nix/profiles/system"
+/// How many of the newest generations are always kept to roll back to.
+const KEEP: u64 = 5
+
+@derive(Eq, Show)
+struct Generation {
+    number: u64
+    /// The `system-N-link` itself.
+    link: str
+    /// The system in the Nix store it points to.
+    system: str
+}
+
+/// Generations that can go: not among the newest, not running, not booted, and not the default for
+/// the next boot.
+fn removable_generations() -> Vec<Generation> needs { std.sys.Fs } {
+    let in_use: Vec<str> = []
+    for path in [PROFILE, "/run/current-system", "/run/booted-system"] {
+        if resolved(path) is .Some(found) { in_use.push(found.clone()) }
+    }
+    removable(generations(PROFILE), in_use)
+}
+
+fn generations(profile: str) -> Vec<Generation> needs { std.sys.Fs } {
+    let all: Vec<Generation> = []
+    let (dir, name) = match cut_last(profile, "/") {
+        .Some((dir, name)) => (dir.clone(), name.clone())
+        .None => return all
+    }
+    for entry in names_in(dir) ?? [] {
+        let number = parse_number(before(after(entry, "$name-") ?? "", "-link") ?? "")
+        if number is .Some(number) {
+            let link = join(dir, entry)
+            let system = try { std.sys.Fs.read_link(link)? } catch { std.sys.IoError { .. } => continue }
+            all.push(Generation { number, link, system })
+        }
+    }
+    all.sort_by { (a: Generation, b: Generation) -> std.Ordering => a.number.cmp(b.number) }
+    all
+}
+
+fn removable(all: Vec<Generation>, in_use: Vec<str>) -> Vec<Generation> {
+    let old = if all.len() > KEEP { all.slice(0, all.len() - KEEP) } else { [] }
+    old.filter { g => !in_use.contains(g.system) }
+}
+
+/// Space that only old generations take up, and which ones they are.
+pub fn old_generations() -> (Option<u64>, str) needs { Host } {
+    let old = removable_generations()
+    if old.is_empty() {
+        return (.Some(0), "Nothing to delete. The newest $KEEP are kept to roll back to.")
+    }
+    let first = old[0].number
+    let last = old[old.len() - 1].number
+    let which = if first == last {
+        "Deletes generation $first"
+    } else {
+        "Deletes ${old.len()} generations between $first and $last"
+    }
+    (only_used_by(old), "$which. The newest $KEEP and the running one stay, so you can still roll back. Also clears unused Nix packages.")
+}
+
+fn only_used_by(old: Vec<Generation>) -> Option<u64> needs { Host } {
+    let roots = capture(["nix-store", "--gc", "--print-roots"])?
+    let kept: Vec<str> = []
+    for line in roots.lines() {
+        if cut_last(line, " -> ") is .Some((root, path)) {
+            let root = root.trim_matches("\"")
+            if !old.any({ g => g.link == root }) { kept.push(path.clone()) }
+        }
+    }
+    let kept = nix_store(["--query", "--requisites"], sorted(kept))?
+    let mine = nix_store(["--query", "--requisites"], sorted(old.map { g => g.system.clone() }))?
+    store_size(lines_not_in(mine, kept))
+}
+
+/// The lines of `text` that aren't in `other`.
+fn lines_not_in(text: str, other: str) -> Vec<str> {
+    let known: Set<str> = Set.new()
+    for line in other.lines() { known.insert(line.clone()) }
+    text.lines().filter { l => !known.contains(l) }
+}
+
+/// Space taken up by store paths that nothing refers to.
+pub fn unused_packages() -> (Option<u64>, str) needs { Host } {
+    (dead_size(), "Left behind by updates and removed apps. No generation or profile uses them.")
+}
+
+fn dead_size() -> Option<u64> needs { Host } {
+    let dead = sorted(capture(["nix-store", "--gc", "--print-dead"])?.lines().filter { l => l.starts_with("/") })
+    // Interrupted builds leave paths behind that Nix has no size for.
+    let invalid = nix_store(["--check-validity", "--print-invalid"], dead)?
+    store_size(lines_not_in(std.text.join(dead, "\n"), invalid))
+}
+
+fn store_size(paths: Vec<str>) -> Option<u64> needs { Host } {
+    if paths.is_empty() { return .Some(0) }
+    let total = 0u64
+    for line in nix_store(["--query", "--size"], sorted(paths))?.lines() { total += parse_number(line.trim())? }
+    .Some(total)
+}
+
+/// Asks `nix-store`, split up so the command line never gets too long.
+fn nix_store(question: [str], paths: Vec<str>) -> Option<str> needs { Host } {
+    let answer = ""
+    let from = 0u64
+    while from < paths.len() {
+        let to = if from + 5000 < paths.len() { from + 5000 } else { paths.len() }
+        answer.push(capture(with_args(with_args(["nix-store"], question), paths[from..to]))?)
+        from = to
+    }
+    .Some(answer)
+}
+
+/// Run by the privileged helper.
+pub fn delete_old_generations() needs { Host } fails { Failure } {
+    let old = removable_generations()
+    if old.is_empty() {
+        say("There are no old generations to delete.")
+        return
+    }
+    let numbers = old.map { g => "${g.number}" }
+    // Before anything leaves the store: the boot menu must not offer a generation whose files are
+    // gone.
+    let deleted = try {
+        run_nix(with_args(["nix-env", "--profile", PROFILE, "--delete-generations"], numbers), "")?
+        run_nix(["$PROFILE/bin/switch-to-configuration", "boot"], "")?
+    }
+    if deleted is .Err(e) {
+        try { restore_generations(old)? } catch {
+            undo => fail Failure { message: "$e; restoring the generations failed too: $undo" }
+        }
+        fail Failure { message: "no generation was deleted: $e" }
+    }
+    collect_garbage()?
+}
+
+/// Puts back generations whose files are all still in the store.
+fn restore_generations(old: Vec<Generation>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for g in old {
+        if !taken(g.link) { std.sys.Fs.symlink(g.system, g.link)? }
+    }
+}
+
+/// Run by the privileged helper.
+pub fn collect_garbage() needs { Host } fails { Failure } { run_nix(["nix-collect-garbage"], "")? }
+
+// ---------------------------------------------------------------------------
+// The module Toolbox writes
+// ---------------------------------------------------------------------------
+
+/// A nixpkgs attribute such as `vlc`, `kdePackages.kate` or `programs.steam`.
+fn valid_attr(name: str) -> bool {
+    for part in name.split(".") {
+        let bytes: [u8] = part
+        if part.is_empty() || !bytes.all({ b => std.text.is_ascii_alnum(b) || b == '_' || b == '+' || b == '-' }) { return false }
+    }
+    !name.starts_with("services.") && !(after(name, PROGRAMS) ?? "").contains(".")
+}
+
+/// Quotes the parts of an attribute path that Nix wouldn't read as a name.
+fn quoted(name: str) -> str {
+    let keywords = ["assert", "else", "if", "in", "inherit", "let", "or", "rec", "then", "with"]
+    let parts = name.split(".").map { p =>
+        let plain = !p.is_empty() && (std.text.is_ascii_alpha(p.byte(0)) || p.byte(0) == '_')
+        if plain && !p.contains("+") && !keywords.any({ k => k == p }) { p.clone() } else { "\"$p\"" }
+    }
+    std.text.join(parts, ".")
+}
+
+fn is_option(name: str) -> bool { name == FLATPAK || name.starts_with(PROGRAMS) }
+
+/// `names` must be sorted.
+fn render_module(names: Vec<str>) -> str {
+    let out = HEADER.clone()
+    out.push("  environment.systemPackages = [\n")
+    for name in names { if !is_option(name) { out.push("    pkgs.${quoted(name)}\n") } }
+    out.push("  ];\n")
+    for name in names { if is_option(name) { out.push("  ${quoted(name)}.enable = true;\n") } }
+    out.push("}\n")
+    out
+}
+
+/// Reads back what `render_module` wrote; `None` if anything else is in there.
+fn parse_module(text: str) -> Option<Vec<str>> {
+    let found: Vec<str> = []
+    for line in text.lines() {
+        let line = line.trim()
+        let name = after(line, "pkgs.") ?? before(line, ".enable = true;") ?? ""
+        if !name.is_empty() { found.push(name.replace("\"", "")) }
+    }
+    let names = sorted(found)
+    if names.all({ n => n == FLATPAK || valid_attr(n) }) && render_module(names) == text { .Some(names) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// The import line in configuration.nix
+// ---------------------------------------------------------------------------
+
+fn imports_module(config: str) -> bool {
+    std.text.from_utf8_lossy(code_only(config)).contains(MODULE)
+}
+
+fn skip_space(code: [u8], from: u64) -> u64 {
+    let i = from
+    while i < code.len && std.text.is_ascii_space(code[i]) { i += 1 }
+    i
+}
+
+fn in_name(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '\'' || b == '-' || b == '.'
+}
+
+/// Adds the module to the end of the top-level `imports` list. Returns `None` unless there is
+/// exactly one such list, rather than guess.
+fn add_import(config: str) -> Option<str> {
+    let code = code_only(config)
+    let lists: Vec<u64> = []
+    let depth = 0u64
+    let i = 0u64
+    while i < code.len() {
+        let b = code[i]
+        if in_name(b) {
+            let start = i
+            while i < code.len() && in_name(code[i]) { i += 1 }
+            if depth == 1 && i - start == 7 && at(code, start, "imports") {
+                let equals = skip_space(code, i)
+                let list = skip_space(code, equals + 1)
+                if list < code.len() && code[equals] == '=' && code[list] == '[' { lists.push(list) }
+            }
+            continue
+        }
+        if b == '{' || b == '[' || b == '(' { depth += 1 }
+        if b == '}' || b == ']' || b == ')' {
+            if depth == 0 { return .None }
+            depth -= 1
+        }
+        i += 1
+    }
+    if lists.len() != 1 { return .None }
+    let open = lists[0]
+    let close = open
+    let depth = 0u64
+    while close < code.len() {
+        let b = code[close]
+        if b == '{' || b == '[' || b == '(' { depth += 1 }
+        if b == '}' || b == ']' || b == ')' { depth -= 1 }
+        if depth == 0 { break }
+        close += 1
+    }
+    if close == code.len() { return .None }
+
+    let line = match cut_last(config[0..close], "\n") {
+        .Some((above, _)) => above.len + 1
+        .None => 0
+    }
+    let indent = config[line..close].clone()
+    let (at, entry) = if line > open && indent.trim().is_empty() {
+        (line, "$indent  ./$MODULE\n")
+    } else {
+        (close, " ./$MODULE ")
+    }
+    .Some("${config[0..at]}$entry${config[at..config.len]}")
+}
+
+/// A comment or string in Nix code.
+@derive(Copy)
+struct Blank {
+    from: u64
+    to: u64
+    /// Keeps a string visible as a value.
+    first: u8
+}
+
+/// The same text with comments and strings blanked out, so that offsets still match and brackets
+/// or names inside them can't be mistaken for code.
+fn code_only(text: str) -> Vec<u8> {
+    let blanks: Vec<Blank> = []
+    let _ = skip_code(text, 0, false, mut blanks)
+    let code: Vec<u8> = Vec.new()
+    code.push_bytes(text)
+    for b in blanks {
+        for i in b.from..b.to { code[i] = ' ' }
+        code[b.from] = b.first
+    }
+    code
+}
+
+/// Walks over Nix code from `i` and notes each comment and string in `blanks`. Inside `${ }` it
+/// stops after the closing brace. Returns where it stopped.
+fn skip_code(s: [u8], from: u64, interpolation: bool, mut blanks: Vec<Blank>) -> u64 {
+    let i = from
+    let depth = 0u64
+    while i < s.len {
+        let c = s[i]
+        if c == '#' {
+            let start = i
+            while i < s.len && s[i] != '\n' { i += 1 }
+            blanks.push(Blank { from: start, to: i, first: ' ' })
+        } else if at(s, i, "/*") {
+            let start = i
+            i += 2
+            while i < s.len && !at(s, i, "*/") { i += 1 }
+            i = if i < s.len { i + 2 } else { s.len }
+            blanks.push(Blank { from: start, to: i, first: ' ' })
+        } else if c == '"' || at(s, i, "''") {
+            let end = skip_string(s, i, c == '"')
+            blanks.push(Blank { from: i, to: end, first: '"' })
+            i = end
+        } else if std.text.is_ascii_alpha(c) || c == '_' {
+            // Names may contain quotes: foldl'
+            while i < s.len && in_name(s[i]) && s[i] != '.' { i += 1 }
+        } else {
+            if c == '{' { depth += 1 }
+            if c == '}' {
+                if interpolation && depth == 0 { return i + 1 }
+                if depth > 0 { depth -= 1 }
+            }
+            i += 1
+        }
+    }
+    i
+}
+
+/// Returns the end of the string that starts at `from`: `"..."` or `''...''`.
+fn skip_string(s: [u8], from: u64, double: bool) -> u64 {
+    let i = from + if double { 1 } else { 2 }
+    while i < s.len {
+        if at(s, i, "$${") {
+            let inner: Vec<Blank> = []
+            i = skip_code(s, i + 2, true, mut inner)
+        } else if double {
+            if s[i] == '"' { return i + 1 }
+            i += if s[i] == '\\' { 2 } else { 1 }
+        } else if at(s, i, "'''") || at(s, i, "''$$") {
+            i += 3
+        } else if at(s, i, "''\\") {
+            i += 4
+        } else if at(s, i, "''") {
+            return i + 2
+        } else {
+            i += 1
+        }
+    }
+    s.len
+}

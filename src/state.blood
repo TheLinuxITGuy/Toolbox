@@ -1,0 +1,364 @@
+/// What the window shows and what its buttons do. Nothing here touches the system: work for the
+/// background is put in `App.asks`, and the main loop in `window.blood` picks it up.
+namespace toolbox
+
+const LOG_CAP: u64 = 5000
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Apps, Cursor, System, Cleanup }
+
+@derive(Copy, Eq, Show)
+pub enum Popup { Scope, Colors }
+
+/// A batch run in progress, or just finished, until dismissed.
+pub struct RunView {
+    tasks: Vec<Task>
+    states: Vec<StepState>
+    /// The run mirrors the front of the queue; finished items leave the queue.
+    from_queue: bool
+    finished: bool = false
+    cancelled: bool = false
+}
+
+/// Work for the main loop.
+@derive(Eq, Show)
+pub enum Ask {
+    Scan
+    ScanCleanup
+    Run { tasks: Vec<Task> }
+    LoadCatalog
+    Launch { argv: Vec<str> }
+    Copy { text: str }
+    SaveSettings
+    UploadPreviews
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Show(Tab)
+    Open(Popup)
+    ClosePopup
+    Rescan
+    SetScope(FlatpakScope)
+    SetTint(Tint)
+    /// `done` once the slider is let go.
+    SetSaturation { value: u64, done: bool }
+    Search(str)
+    Fold(str)
+    ReloadCatalog
+    EditCatalog
+    Toggle(Task)
+    Launch(Vec<str>)
+    PickCursor(str)
+    ApplyCursor
+    Unqueue(u64)
+    /// Swaps a queued task with the one after it.
+    Swap(u64)
+    ClearQueue
+    RunQueue
+    Stop
+    Dismiss
+    CopyLog
+    ClearLog
+    /// Points to scroll the log, down being positive.
+    ScrollLog(f32)
+    ResizeQueue(f32)
+    ResizeLog(f32)
+    /// Time to look at the background work.
+    Tick
+    /// Time to look at the Omarchy theme.
+    CheckTheme
+}
+
+pub struct App {
+    family: Option<Family>
+    /// Why system packages can't be changed here, if they can't (NixOS).
+    native_blocked: Option<str> = .None
+    config_path: str = ""
+    /// The desktop only shows a new cursor theme after the next login.
+    relogin: bool = false
+    apps: Vec<AppEntry> = []
+    source: str = ""
+    scan: Option<SystemScan> = .None
+    /// The Flatpak scope the Cleanup tab was scanned for; `None` asks for a new scan.
+    cleanup_scope: Option<FlatpakScope> = .None
+    cleanup: Option<Vec<CleanupItem>> = .None
+    cursors: Vec<CursorTheme> = []
+    /// Uploaded previews, one for each of `cursors`.
+    previews: Vec<ui.ImageId> = []
+    logo: Option<ui.ImageId> = .None
+    queue: Vec<Task> = []
+    run: Option<RunView> = .None
+    stopping: bool = false
+    log: Vec<str> = []
+    /// How far the log is scrolled up from its end, in points; it follows new lines at 0.
+    log_up: f32 = 0.0
+    tab: Tab = .Apps
+    popup: Option<Popup> = .None
+    filter: str = ""
+    folded: Vec<str> = []
+    scope: FlatpakScope = .System
+    cursor_choice: str = "Bibata-Modern-Classic"
+    settings: Settings = Settings {}
+    /// Text of the current Omarchy theme file, to notice changes.
+    theme_text: str = ""
+    system: Option<Palette> = .None
+    palette: Palette = dark_palette()
+    queue_w: f32 = 380.0
+    log_h: f32 = 190.0
+    ticks: u64 = 0
+    asks: Vec<Ask> = []
+}
+
+pub fn App.say(mut a: App, line: str) {
+    // Dropping a tenth at a time keeps a long log from being moved on every line.
+    if a.log.len() >= LOG_CAP { a.log.drop_front(LOG_CAP / 10) }
+    a.log.push(line.clone())
+    // Whoever is reading further up keeps seeing the same lines.
+    if a.log_up > 0.0 { a.log_up += LOG_LINE }
+}
+
+pub fn App.running(a: App) -> bool {
+    if a.run is .Some(r) { !r.finished } else { false }
+}
+
+/// Queue entries that belong to the active run and must not be edited.
+pub fn App.locked(a: App) -> u64 {
+    if a.run is .Some(r) { if r.from_queue && !r.finished { return r.tasks.len() } }
+    0
+}
+
+pub fn App.needs_root(a: App) -> bool {
+    let no_flatpak = if a.scan is .Some(s) { !s.flatpak_available } else { false }
+    a.queue.any({ t => t.needs_root(a.scope) || no_flatpak && t.is_flatpak() })
+}
+
+pub fn App.queued(a: App, task: Task) -> bool { a.queue.any({ t => t == task }) }
+
+pub fn App.catalog_loaded(mut a: App, c: Catalog) {
+    for w in c.warnings { a.say("⚠ $w") }
+    let name = if a.family is .Some(f) { f.name() } else { "Unsupported distro (Flatpak only)" }
+    a.say("$name · ${c.apps.len()} apps loaded from ${c.source}")
+    a.apps = c.apps.clone()
+    a.source = c.source.clone()
+}
+
+pub fn App.rescan(mut a: App) {
+    a.cleanup_scope = .None
+    a.asks.push(.Scan)
+    a.scan_cleanup_if_shown()
+}
+
+/// Scanned when the tab is opened, not at startup: it can take a while.
+fn App.scan_cleanup_if_shown(mut a: App) {
+    if a.tab != .Cleanup || a.cleanup_scope == .Some(a.scope) || a.running() { return }
+    a.cleanup_scope = .Some(a.scope)
+    a.cleanup = .None
+    a.asks.push(.ScanCleanup)
+}
+
+/// Adds a task, or removes it if the identical task is already queued. A conflicting task (install
+/// against remove of the same app) is replaced. Updates are kept at the front, so the queue shows
+/// the real run order.
+pub fn App.toggle(mut a: App, task: Task) {
+    let locked = a.locked()
+    let kept = a.queue.slice(0, locked)
+    let rest = a.queue.slice(locked, a.queue.len())
+    if rest.any({ t => t == task }) {
+        rest.retain { t => t != task }
+    } else {
+        rest.retain { t => !t.conflicts(task) }
+        rest.push(task.clone())
+        sort_queue(mut rest)
+    }
+    kept.append_cloned(rest)
+    a.queue = kept
+}
+
+pub fn App.start_run(mut a: App, tasks: Vec<Task>, from_queue: bool) {
+    if a.running() || tasks.is_empty() { return }
+    a.say("── Running ${tasks.len()} task(s) ──")
+    a.stopping = false
+    a.asks.push(.Run { tasks: tasks.clone() })
+    a.run = .Some(RunView { tasks: tasks.clone(), states: tasks.map({ _ => StepState.Pending }), from_queue })
+}
+
+fn App.finish_run(mut a: App, cancelled: bool) {
+    let .Some(run) = a.run.clone() else { return }
+    if run.finished { return }
+    let ok: u64 = 0
+    let failed: u64 = 0
+    for s in run.states {
+        if s is .Done { ok += 1 }
+        if s is .Failed { .. } { failed += 1 }
+    }
+    if run.from_queue {
+        let kept: Vec<Task> = []
+        for i in 0..a.queue.len() {
+            if i >= run.states.len() || run.states[i] != .Done { kept.push(a.queue[i].clone()) }
+        }
+        a.queue = kept
+    }
+    run.finished = true
+    run.cancelled = cancelled
+    a.run = .Some(run)
+    a.say("── Finished: $ok succeeded, $failed failed${if cancelled { ", stopped early" } else { "" }} ──")
+    a.rescan()
+}
+
+/// Something the background work reported.
+pub fn App.heard(mut a: App, e: Event) {
+    match e {
+        .Log { line } => a.say(line)
+        .Step { index, state } => {
+            if a.run.clone() is .Some(run) {
+                if index < run.states.len() {
+                    let next = run.clone()
+                    next.states[index] = state.clone()
+                    a.run = .Some(next)
+                }
+            }
+        }
+        .Ready => ()
+        .Finished { cancelled } => a.finish_run(cancelled)
+        .Scanned { scan } => {
+            a.cursors = scan.cursors.clone()
+            a.scan = .Some(scan.clone())
+            a.asks.push(.UploadPreviews)
+        }
+        .Cleanup { items } => a.cleanup = .Some(items.clone())
+    }
+}
+
+/// The background process of the run is gone. Usually everything was reported before that.
+pub fn App.run_ended(mut a: App) {
+    if a.running() {
+        a.say("⚠ The run stopped unexpectedly.")
+        a.finish_run(true)
+    }
+}
+
+pub fn App.recolor(mut a: App) { a.palette = Palette.new(a.settings, a.system) }
+
+/// Takes in the text of the Omarchy theme file.
+pub fn App.theme_read(mut a: App, text: str) {
+    if text == a.theme_text { return }
+    a.theme_text = text.clone()
+    a.system = omarchy_palette(text)
+    a.recolor()
+}
+
+fn within(x: f32, low: f32, high: f32) -> f32 { std.f32.max(low, std.f32.min(x, high)) }
+
+pub fn App.update(mut a: App, msg: Msg) {
+    match msg {
+        .Show(tab) => {
+            a.tab = tab
+            a.scan_cleanup_if_shown()
+        }
+        .Open(popup) => a.popup = if a.popup == .Some(popup) { .None } else { .Some(popup) }
+        .ClosePopup => a.popup = .None
+        .Rescan => a.rescan()
+        .SetScope(scope) => {
+            a.scope = scope
+            a.popup = .None
+            a.scan_cleanup_if_shown()
+        }
+        .SetTint(tint) => {
+            a.settings.tint = tint
+            a.recolor()
+            a.asks.push(.SaveSettings)
+        }
+        .SetSaturation { value, done } => {
+            a.settings.saturation = std.num.min(value, MAX_SATURATION)
+            a.recolor()
+            // Wait until the slider is let go.
+            if done { a.asks.push(.SaveSettings) }
+        }
+        .Search(text) => a.filter = text.clone()
+        .Fold(category) => {
+            if a.folded.contains(category) {
+                a.folded = a.folded.filter({ c => c != category })
+            } else {
+                a.folded.push(category.clone())
+            }
+        }
+        .ReloadCatalog => a.asks.push(.LoadCatalog)
+        .EditCatalog => {
+            let argv: Vec<str> = ["xdg-open"]
+            argv.push(a.config_path.clone())
+            a.asks.push(.Launch { argv })
+        }
+        .Toggle(task) => a.toggle(task)
+        .Launch(argv) => a.asks.push(.Launch { argv: argv.clone() })
+        .PickCursor(name) => a.cursor_choice = name.clone()
+        .ApplyCursor => {
+            let theme = a.cursor_choice.clone()
+            a.start_run([Task.Cursor { theme }], false)
+        }
+        .Unqueue(i) => {
+            if a.run is .None && i < a.queue.len() { let _ = a.queue.try_remove(i) }
+        }
+        .Swap(i) => {
+            // Moves never cross the updates-first and cleanup-last boundaries.
+            if a.run is .None && a.can_swap(i) { a.queue.swap(i, i + 1) }
+        }
+        .ClearQueue => if a.run is .None { a.queue = [] }
+        .RunQueue => {
+            sort_queue(mut a.queue)
+            let tasks = a.queue.clone()
+            a.start_run(tasks, true)
+        }
+        .Stop => a.stopping = true
+        .Dismiss => {
+            if !a.running() { a.run = .None }
+        }
+        .CopyLog => a.asks.push(.Copy { text: std.text.join(a.log, "\n") })
+        .ClearLog => {
+            a.log = []
+            a.log_up = 0.0
+        }
+        .ScrollLog(dy) => a.log_up = std.f32.max(0.0, a.log_up - dy)
+        .ResizeQueue(w) => a.queue_w = within(w, 300.0, 560.0)
+        .ResizeLog(h) => a.log_h = within(h, 80.0, 420.0)
+        .Tick => a.ticks += 1
+        .CheckTheme => ()
+    }
+}
+
+/// Whether the tasks at `i` and `i + 1` may trade places.
+pub fn App.can_swap(a: App, i: u64) -> bool {
+    i + 1 < a.queue.len() && a.queue[i].run_priority() == a.queue[i + 1].run_priority()
+}
+
+/// Whether one source of an app is on the system.
+@derive(Copy, Eq, Show)
+pub enum Presence {
+    /// The scan hasn't finished.
+    Unknown
+    Missing
+    Installed
+    /// Comes from the user's own NixOS configuration, so Toolbox can't remove it.
+    Theirs
+}
+
+pub fn App.flatpak_presence(a: App, id: str) -> Presence {
+    let .Some(scan) = a.scan else { return .Unknown }
+    if scan.flatpaks.contains(id) { .Installed } else { .Missing }
+}
+
+/// Zen from its own install script.
+pub fn App.zen_presence(a: App) -> Presence {
+    let .Some(scan) = a.scan else { return .Unknown }
+    if scan.zen is .Some(_) { .Installed } else { .Missing }
+}
+
+pub fn App.native_presence(a: App, app: AppEntry) -> Presence {
+    let .Some(scan) = a.scan else { return .Unknown }
+    if app.native.all({ p => scan.native.contains(p) }) { return .Installed }
+    // On NixOS `native` holds only what Toolbox added; apps from the user's own configuration are
+    // recognised by their command.
+    let words = app.exec.split_whitespace()
+    if !words.is_empty() && scan.nix_commands.contains(words[0]) { return .Theirs }
+    .Missing
+}

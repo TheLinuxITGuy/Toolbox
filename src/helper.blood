@@ -1,0 +1,153 @@
+/// The privileged helper: one `pkexec` per run, fed line-based requests on stdin.
+namespace toolbox
+
+pub const HELPER_FLAG: str = "--privileged-helper"
+const DONE_MARKER: str = "\u{1e}TOOLBOX-STEP-DONE "
+
+/// The runner's end of the helper.
+linear struct Helper {
+    child: std.sys.IoChild
+    lines: Lines
+}
+
+fn Helper.start() -> Helper needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?
+    let how = std.sys.SpawnOptions { stdin: .Pipe, ..streams(.Capture, .MergeStdout) }
+    let child = std.sys.spawn_io((Run { argv: ["pkexec", exe, HELPER_FLAG] }).command(), how)?
+    Helper { child: move child, lines: Lines {} }
+}
+
+/// Sends one request and logs what the helper says until it is done. Returns why the request
+/// failed, an empty text if it didn't, or nothing if the helper is gone.
+fn Helper.request(mut h: Helper, line: str) -> Option<str> needs { std.sys.Stdio } {
+    // If the write fails we still read on, so pkexec's own error is logged.
+    let _ = try h.child.write_all("$line\n")
+    while h.lines.next(mut h.child) is .Some(text) {
+        if cut(text, DONE_MARKER) is .Some((said, answer)) {
+            if !said.is_empty() { log(said) }
+            if answer == "ok" { return .Some("") }
+            return .Some(after(answer, "err ") ?? answer.clone())
+        }
+        if !text.is_empty() { log(text) }
+    }
+    .None
+}
+
+/// Ends the helper's request loop and waits until it is gone.
+fn Helper.close(move h: Helper) needs { std.sys.Process } {
+    let Helper { child, lines: _ } = move h
+    std.sys.IoChild.close_stdin(mut child)
+    let _ = try std.sys.IoChild.wait(move child)
+}
+
+/// Entry point when the program is started as `pkexec linux-toolbox --privileged-helper`. Accepts
+/// only a fixed set of verbs with validated names. The one shell command it runs is fixed text, see
+/// `BRAVE_ORIGIN_INSTALL`.
+pub fn helper_main() -> u8 needs { Host } {
+    if std.os.current_euid() != .Some(0) {
+        std.sys.Stdio.eprintln("$HELPER_FLAG must be started as root through pkexec")
+        return 2
+    }
+    let fam = match Family.detect() {
+        .Some(fam) => fam
+        .None => {
+            std.sys.Stdio.eprintln("unsupported distribution")
+            return 1
+        }
+    }
+    // A step that has begun is finished even when nobody reads the output any more.
+    std.sys.Process.ignore_sigpipe()
+    let apt_fresh = false
+    let input = Input {}
+    while input.line() is .Some(line) {
+        let words = line.split_whitespace()
+        if words.is_empty() { continue }
+        if (try helper_request(fam, words[0], words.slice(1, words.len()), mut apt_fresh)) is .Err(e) {
+            say("\n${DONE_MARKER}err $e")
+        } else {
+            say("\n${DONE_MARKER}ok")
+        }
+    }
+    0
+}
+
+/// Fails for anything that isn't exactly what the window would ask for.
+fn check_request(verb: str, names: Vec<str>) fails { Failure } {
+    if names.find({ n => !valid_name(n) }) is .Some(bad) {
+        fail Failure { message: "refusing suspicious name ${std.text.fmt_quoted(bad)}" }
+    }
+    let takes_names = verb == "install" || verb == "remove" || verb == "flatpak-install" || verb == "flatpak-remove"
+    if takes_names == names.is_empty() {
+        fail Failure { message: "malformed request ${std.text.fmt_quoted(verb)}" }
+    }
+}
+
+fn helper_request(fam: Family, verb: str, names: Vec<str>, mut apt_fresh: bool) needs { Host } fails { Failure } {
+    check_request(verb, names)?
+    if Cleanup.from_verb(verb) is .Some(what) { return what.run(fam)? }
+    if fam is .Fedora && (verb == "install" || verb == "remove" || verb == "upgrade") && is_image_based() {
+        fail Failure { message: "image-based (rpm-ostree) system: use Flatpaks or rpm-ostree instead" }
+    }
+    match verb {
+        "install" if fam is .NixOS => nixos_install(names)?
+        "remove" if fam is .NixOS => nixos_remove(names)?
+        "upgrade" if fam is .NixOS => nixos_upgrade()?
+        "install" => {
+            let scripted = names.any({ n => has_own_script(fam, n) })
+            let packaged = names.filter { n => !has_own_script(fam, n) }
+            if scripted && !has_cmd("curl") { packaged.push("curl") }
+            if !packaged.is_empty() {
+                refresh_apt(fam, mut apt_fresh)
+                run_root(fam.install_argv(packaged))?
+            }
+            if scripted { run_root(["sh", "-c", BRAVE_ORIGIN_INSTALL])? }
+        }
+        "remove" => run_root(fam.remove_argv(names))?
+        "upgrade" => {
+            for argv in fam.upgrade_argvs() { run_root(argv)? }
+            apt_fresh = true
+        }
+        "flatpak-setup" => {
+            if !has_cmd("flatpak") {
+                if fam is .NixOS {
+                    nixos_enable_flatpak()?
+                } else {
+                    refresh_apt(fam, mut apt_fresh)
+                    run_root(fam.install_argv(["flatpak"]))?
+                }
+            }
+            run_root(flathub_argv(.System))?
+        }
+        "flatpak-install" => run_root(flatpak_install_argv(.System, names))?
+        "flatpak-remove" => run_root(flatpak_remove_argv(.System, names))?
+        "flatpak-update" => run_root(flatpak_update_argv(.System))?
+        _ => fail Failure { message: "unknown request ${std.text.fmt_quoted(verb)}" }
+    }
+}
+
+/// Brave's own installer (https://brave.com/origin/linux/), which adds Brave's package repository
+/// and installs Brave Origin from it. It is downloaded completely before it runs, so a failed
+/// download is a failed step; in `curl ... | sh` it would look like a success.
+const BRAVE_ORIGIN_INSTALL: str = "script=$$(curl -fsS https://dl.brave.com/install.sh) && FLAVOR=origin sh -c \"$$script\""
+
+/// Whether a package comes from its maker's install script, because the distribution doesn't have
+/// it. On Arch that script needs an AUR helper, and those refuse to run as root.
+pub fn has_own_script(fam: Family, name: str) -> bool {
+    name == "brave-origin" && (fam is .Debian || fam is .Fedora)
+}
+
+/// Updates apt's package lists once per run.
+fn refresh_apt(fam: Family, mut fresh: bool) needs { Host } {
+    if fam is .Debian && !fresh {
+        if (try run_root(apt_update_argv())) is .Err(_) {
+            say("warning: apt-get update failed; continuing with cached package lists")
+        }
+        fresh = true
+    }
+}
+
+/// Runs a program as root, with its output going to the log.
+pub fn run_root(argv: Vec<str>) needs { Host } fails { Failure } {
+    say("# ${std.text.join(argv, " ")}")
+    (Run { argv: argv.clone(), env: [("DEBIAN_FRONTEND", "noninteractive")] }).inherit()?
+}

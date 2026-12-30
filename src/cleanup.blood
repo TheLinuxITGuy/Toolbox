@@ -1,0 +1,233 @@
+/// The Cleanup tab: finds out how much space can be freed, and frees it.
+///
+/// `scan_cleanup` runs as the user and never changes anything. `Cleanup.run` runs as root in the
+/// `pkexec` helper; it takes no names or paths from the window and works out for itself what is
+/// safe to delete.
+namespace toolbox
+
+const LOG_DAYS: i64 = 14
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Cleanup {
+    PackageCache
+    FlatpakRuntimes
+    Logs
+    NixGenerations
+    NixStore
+}
+
+pub const CLEANUPS: [Cleanup; 5] = [.PackageCache, .FlatpakRuntimes, .Logs, .NixGenerations, .NixStore]
+
+pub fn Cleanup.label(c: Cleanup) -> str {
+    match c {
+        .PackageCache => "Package downloads"
+        .FlatpakRuntimes => "Unused Flatpak runtimes"
+        .Logs => "Old system logs"
+        .NixGenerations => "Old NixOS generations"
+        .NixStore => "Unused Nix packages"
+    }
+}
+
+/// What the privileged helper is asked to do.
+pub fn Cleanup.verb(c: Cleanup) -> str {
+    match c {
+        .PackageCache => "clean-packages"
+        .FlatpakRuntimes => "clean-flatpak"
+        .Logs => "clean-logs"
+        .NixGenerations => "clean-generations"
+        .NixStore => "clean-store"
+    }
+}
+
+pub fn Cleanup.from_verb(verb: str) -> Option<Cleanup> {
+    for c in CLEANUPS { if c.verb() == verb { return .Some(c) } }
+    .None
+}
+
+fn Cleanup.applies_to(c: Cleanup, fam: Option<Family>) -> bool {
+    match c {
+        .PackageCache => fam is .Some(_) && fam != .Some(.NixOS)
+        .FlatpakRuntimes | .Logs => true
+        .NixGenerations | .NixStore => fam == .Some(.NixOS)
+    }
+}
+
+/// One row of the tab.
+@derive(Eq, Show, std.Json)
+pub struct CleanupItem {
+    kind: Cleanup
+    /// `None` when only root can tell.
+    bytes: Option<u64>
+    detail: str
+}
+
+pub fn CleanupItem.is_clean(i: CleanupItem) -> bool { i.bytes == .Some(0) }
+
+pub fn scan_cleanup(fam: Option<Family>, scope: FlatpakScope) -> Vec<CleanupItem> needs { Host } {
+    let items: Vec<CleanupItem> = []
+    for kind in CLEANUPS {
+        if !kind.applies_to(fam) { continue }
+        let (bytes, detail) = match kind {
+            .PackageCache => package_cache(fam ?? .Debian)
+            .FlatpakRuntimes => match flatpak_runtimes(scope) {
+                .Some(found) => found.clone()
+                .None => continue
+            }
+            .Logs => old_logs()
+            .NixGenerations => old_generations()
+            .NixStore => unused_packages()
+        }
+        items.push(CleanupItem { kind, bytes, detail })
+    }
+    items
+}
+
+/// Called by the privileged helper.
+pub fn Cleanup.run(c: Cleanup, fam: Family) needs { Host } fails { Failure } {
+    match c {
+        .PackageCache => run_root(package_cache_argv(fam, is_image_based())?)?
+        .FlatpakRuntimes => run_root(flatpak_unused_argv(.System))?
+        .Logs => run_root(["journalctl", "--vacuum-time=${LOG_DAYS}d"])?
+        .NixGenerations if fam is .NixOS => delete_old_generations()?
+        .NixStore if fam is .NixOS => collect_garbage()?
+        .NixGenerations | .NixStore => fail Failure { message: "this is only for NixOS" }
+    }
+}
+
+pub fn flatpak_unused_argv(scope: FlatpakScope) -> Vec<str> {
+    ["flatpak", "uninstall", "--unused", scope.flag(), "-y", "--noninteractive"]
+}
+
+pub fn is_image_based() -> bool needs { std.sys.Fs } { exists("/run/ostree-booted") }
+
+/// Only downloads are deleted; everything installed stays.
+fn package_cache_argv(fam: Family, image_based: bool) -> Vec<str> fails { Failure } {
+    match fam {
+        // Keeps the downloads of the installed versions.
+        .Arch => ["pacman", "-Sc", "--noconfirm"]
+        .Debian => ["apt-get", "clean", "-o", "DPkg::Lock::Timeout=120"]
+        .Fedora if image_based => ["rpm-ostree", "cleanup", "--repomd"]
+        .Fedora => ["dnf", "clean", "packages"]
+        .NixOS => fail Failure { message: "NixOS has no package cache" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Measuring
+// ---------------------------------------------------------------------------
+
+fn package_cache(fam: Family) -> (Option<u64>, str) needs { Host } {
+    let used = "Installers that ${fam.manager()} has already used. They are downloaded again if ever needed."
+    match fam {
+        .Arch => {
+            let detail = "Old versions and removed packages. Installed versions are kept, so you can reinstall them offline."
+            let list = match capture(["pacman", "-Q"]) {
+                .Some(list) => list.clone()
+                .None => return (.None, detail)
+            }
+            let installed: Set<str> = Set.new()
+            for line in list.lines() {
+                if cut(line, " ") is .Some((name, version)) { installed.insert("$name-$version") }
+            }
+            let bytes = disk_usage("/var/cache/pacman/pkg") { name, _ =>
+                if cached_package(name) is .Some(p) { !installed.contains(p) } else { false }
+            }
+            (bytes, detail)
+        }
+        .Debian => (disk_usage("/var/cache/apt/archives") { name, _ => name.ends_with(".deb") }, used)
+        .Fedora => {
+            if is_image_based() {
+                let bytes = disk_usage("/var/cache/rpm-ostree/repomd") { _, _ => true }
+                return (bytes, "Downloaded package lists. Your deployments are kept.")
+            }
+            let new = disk_usage("/var/cache/libdnf5") { name, _ => name.ends_with(".rpm") }
+            let old = disk_usage("/var/cache/dnf") { name, _ => name.ends_with(".rpm") }
+            (match (new, old) { (.Some(a), .Some(b)) => .Some(a + b), _ => .None }, used)
+        }
+        .NixOS => (.Some(0), "")
+    }
+}
+
+/// `name-version-release` of a file in pacman's cache.
+fn cached_package(file: str) -> Option<str> {
+    if cut(file, ".pkg.tar") is .Some((package, rest)) {
+        if rest.ends_with(".sig") { return .None }
+        if cut_last(package, "-") is .Some((name, _arch)) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// `None` if Flatpak isn't installed.
+fn flatpak_runtimes(scope: FlatpakScope) -> Option<(Option<u64>, str)> needs { Host } {
+    // Without a terminal Flatpak lists what it would remove, answers its own question with "no" and
+    // exits with an error.
+    let preview = match (Run { argv: ["flatpak", "uninstall", "--unused", scope.flag()] }).output() {
+        .Some((text, _)) => text.clone()
+        .None => return .None
+    }
+    let unused = unused_runtimes(preview)
+    if unused.is_empty() { return .Some((.Some(0), "Shared parts that no installed Flatpak uses any more.")) }
+    let bytes: Option<u64> = .Some(0)
+    let names: Vec<str> = []
+    for runtime in unused {
+        let size = parse_number((capture(["flatpak", "info", scope.flag(), "--show-size", runtime.clone()]) ?? "").trim())
+        bytes = match (bytes, size) { (.Some(a), .Some(b)) => .Some(a + b), _ => .None }
+        names.push(runtime.split("//")[0].clone())
+    }
+    .Some((bytes, "No installed Flatpak uses these: ${std.text.join(names, ", ")}"))
+}
+
+/// Reads rows like ` 1.\t   \torg.gnome.Platform\t50\tr` as `name//branch`.
+fn unused_runtimes(preview: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in preview.lines() {
+        let cols = line.split("\t").map { c => c.trim() }
+        let number = before(cols[0], ".") ?? ""
+        if parse_number(number) is .None { continue }
+        let rest = cols.slice(1, cols.len()).filter { c => !c.is_empty() }
+        if rest.len() >= 2 { found.push("${rest[0]}//${rest[1]}") }
+    }
+    found
+}
+
+fn old_logs() -> (Option<u64>, str) needs { std.sys.Clock, std.sys.Fs } {
+    let limit = std.sys.Clock.wall().ns - LOG_DAYS * 24 * 60 * 60 * 1_000_000_000
+    // journald only deletes archived files, which have an @ in their name.
+    let bytes = disk_usage("/var/log/journal") { name, stat => name.contains("@") && stat.modified.ns < limit }
+    (bytes, "Log files older than $LOG_DAYS days.")
+}
+
+/// Space used by the files below `dir` that `wanted` picks, in whole 4 KiB blocks; symlinks are not
+/// followed. `None` if a folder can't be read, 0 if `dir` doesn't exist.
+fn disk_usage(dir: str, wanted: |str, std.sys.Stat| -> bool) -> Option<u64> needs { std.sys.Fs } {
+    if !taken(dir) { return .Some(0) }
+    let total = 0u64
+    let left = [dir.clone()].to_vec()
+    while left.try_pop() is .Some(folder) {
+        let names = match names_in(folder) {
+            .Some(names) => names.clone()
+            .None => return .None
+        }
+        for name in names {
+            let path = join(folder, name)
+            let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
+            if stat.kind is .Dir {
+                left.push(path)
+            } else if stat.kind is .File && wanted(name, stat) {
+                total += (stat.len + 4095) / 4096 * 4096
+            }
+        }
+    }
+    .Some(total)
+}
+
+/// 1234567890 becomes "1.2 GB", in the units file managers use.
+pub fn human(bytes: u64) -> str {
+    if bytes < 1_000_000 {
+        "${(bytes + 999) / 1000} kB"
+    } else if bytes < 1_000_000_000 {
+        "${std.text.fmt_f64_fixed(bytes.to_f64() / 1e6, 0)} MB"
+    } else {
+        "${std.text.fmt_f64_fixed(bytes.to_f64() / 1e9, 1)} GB"
+    }
+}

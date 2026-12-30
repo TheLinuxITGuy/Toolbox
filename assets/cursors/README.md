@@ -26,4 +26,4 @@ The arrow pointer (`left_ptr`, 48 px size) of each built-in theme, shown in the 
 installed. They come from the same files Toolbox installs, so they keep those themes' licenses: Breeze as above,
 and [Bibata](https://github.com/ful1e5/Bibata_Cursor) v2.0.7 by Abdulkaiz Khatri, GPL-3.0, see
 [`Bibata-LICENSE`](Bibata-LICENSE). To rebuild them, unpack
-the three themes into one folder and run `TOOLBOX_THEMES=/that/folder cargo test write_builtin_previews -- --ignored`.
+the three themes into one folder and run `blood run toolbox.main -- --write-previews /that/folder`.

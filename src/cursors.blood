@@ -1,0 +1,490 @@
+/// Cursor themes: finding, previewing, installing and applying them.
+namespace toolbox
+
+/// Where a built-in cursor theme comes from when it isn't installed yet.
+@derive(Copy)
+enum CursorSource {
+    /// A `.tar.xz` release archive downloaded on demand from Bibata's releases.
+    Bibata
+    /// A `.tar.xz` shipped with Toolbox in `share/linux-toolbox/cursors/`.
+    Bundled
+}
+
+fn CursorSource.note(s: CursorSource) -> str {
+    if s is .Bibata { "downloads automatically from GitHub" } else { "included with Toolbox" }
+}
+
+const BIBATA_RELEASE: str = "https://github.com/ful1e5/Bibata_Cursor/releases/download/v2.0.7"
+
+/// A cursor theme offered out of the box; `name` is its directory name.
+struct BuiltinCursor {
+    name: str
+    label: str
+    source: CursorSource
+}
+
+fn builtins() -> Vec<BuiltinCursor> {
+    [
+        BuiltinCursor { name: "Bibata-Modern-Classic", label: "Bibata Modern Classic", source: .Bibata },
+        BuiltinCursor { name: "Bibata-Modern-Ice", label: "Bibata Modern Ice", source: .Bibata },
+        // KDE's Breeze cursors (GPL-2.0-or-later), see assets/cursors/README.md.
+        BuiltinCursor { name: "Breeze", label: "Breeze (KDE Plasma)", source: .Bundled },
+    ]
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CursorTheme {
+    name: str
+    label: str
+    installed: bool
+    /// How a built-in theme gets installed; `None` for themes found on disk.
+    note: Option<str>
+    /// The theme's arrow pointer, shown next to its name.
+    preview: Option<CursorImage>
+}
+
+/// A cursor image as straight-alpha RGBA, in hex.
+@derive(Eq, Show, std.Json)
+pub struct CursorImage {
+    width: u32
+    height: u32
+    rgba: str
+}
+
+/// The size previews are cut to; the list draws them at half of it, so they stay sharp on 2x
+/// screens.
+pub const PREVIEW_PX: u64 = 48
+
+/// Reads a theme's arrow pointer (XCursor format): the first frame of the image nearest 48 px.
+pub fn cursor_preview(theme_dir: str) -> Option<CursorImage> needs { std.sys.Fs } {
+    for name in ["left_ptr", "default"] {
+        // Links between a theme's cursors are common.
+        let path = join(join(theme_dir, "cursors"), name)
+        if is_file(path) {
+            let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => continue }
+            return decode_xcursor(data)
+        }
+    }
+    .None
+}
+
+/// The little-endian number at `at`, if the file is that long.
+fn word(data: [u8], at: u64) -> Option<u64> {
+    if at + 4 > data.len { return .None }
+    .Some(data[at].to_u64() | data[at + 1].to_u64() << 8 | data[at + 2].to_u64() << 16 | data[at + 3].to_u64() << 24)
+}
+
+fn decode_xcursor(data: [u8]) -> Option<CursorImage> {
+    if !at(data, 0, "Xcur") { return .None }
+    let toc = word(data, 4)?
+    let count = word(data, 12)?
+    let best: Option<(u64, u64, u64)> = .None
+    for i in 0..(if count < 4096 { count } else { 4096 }) {
+        let entry = toc + i * 12
+        let kind = word(data, entry) ?? 0
+        let size = word(data, entry + 4) ?? 0
+        let pos = word(data, entry + 8) ?? 0
+        if kind != 0xfffd_0002 || entry + 12 > data.len { continue }
+        // Of two sizes that are equally far off, the larger one.
+        let off = if size > PREVIEW_PX { size - PREVIEW_PX } else { PREVIEW_PX - size }
+        let better = if best is .Some((o, s, _)) { off < o || off == o && size > s } else { true }
+        if better { best = .Some((off, size, pos)) }
+    }
+    let (_, _, pos) = best?
+    let w = word(data, pos + 16)?
+    let h = word(data, pos + 20)?
+    let x_hot = word(data, pos + 24)?
+    let y_hot = word(data, pos + 28)?
+    let pixels = pos + 36
+    if w == 0 || h == 0 || w > 256 || h > 256 || pixels + w * h * 4 > data.len { return .None }
+
+    // A 48 px square with the hotspot (the pointer's tip) 4 px in from the top-left corner, so the
+    // tips of all themes line up in the list.
+    let rgba: Vec<u8> = Vec.filled(PREVIEW_PX * PREVIEW_PX * 4, 0)
+    for i in 0..PREVIEW_PX * PREVIEW_PX {
+        let x = x_hot + i % PREVIEW_PX
+        let y = y_hot + i / PREVIEW_PX
+        if x < 4 || y < 4 || x - 4 >= w || y - 4 >= h { continue }
+        // Pixels are premultiplied little-endian ARGB.
+        let at = pixels + ((y - 4) * w + x - 4) * 4
+        let a = data[at + 3].to_u64()
+        if a == 0 { continue }
+        for c in 0..3u64 {
+            let v = data[at + 2 - c].to_u64() * 255 / a
+            rgba[i * 4 + c] = (if v < 255 { v } else { 255 }).to_u8()
+        }
+        rgba[i * 4 + 3] = data[at + 3]
+    }
+    .Some(CursorImage { width: PREVIEW_PX.to_u32(), height: PREVIEW_PX.to_u32(), rgba: std.text.to_hex(rgba) })
+}
+
+/// The preview shipped for a built-in theme that isn't installed yet.
+fn bundled_preview(name: str) -> Option<CursorImage> needs { Host } {
+    let path = bundled_cursor_file("previews/$name.png")?
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    let png = try { image.decode(data, image.Caps.default())? } catch { _ => return .None }
+    .Some(CursorImage { width: png.w, height: png.h, rgba: std.text.to_hex(png.pixels) })
+}
+
+/// Finds a cursor file shipped with Toolbox.
+fn bundled_cursor_file(file: str) -> Option<str> needs { Host } {
+    shipped_file("cursors/$file", "assets/cursors/$file")
+}
+
+fn icon_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = [join(data_home(), "icons"), join(home(), ".icons")]
+    for dir in data_dirs() { dirs.push(join(dir, "icons")) }
+    dirs
+}
+
+fn find_cursor_theme(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for dir in icon_dirs() {
+        let path = join(dir, name)
+        if is_dir(join(path, "cursors")) { return .Some(path) }
+    }
+    .None
+}
+
+/// The built-in themes plus every cursor theme already present on the system.
+pub fn discover_cursors() -> Vec<CursorTheme> needs { Host } {
+    let themes: Vec<CursorTheme> = []
+    for c in builtins() {
+        let dir = find_cursor_theme(c.name)
+        let preview: Option<CursorImage> = if dir is .Some(d) { cursor_preview(d) } else { .None }
+        if preview is .None { preview = bundled_preview(c.name) }
+        themes.push(CursorTheme {
+            name: c.name.clone()
+            label: c.label.clone()
+            installed: dir is .Some(_)
+            note: .Some(c.source.note())
+            preview
+        })
+    }
+    let found: Vec<CursorTheme> = []
+    for dir in icon_dirs() {
+        for name in names_in(dir) ?? [] {
+            let path = join(dir, name)
+            if name == "default" || !valid_name(name) || !is_dir(join(path, "cursors")) { continue }
+            if themes.any({ t => t.name == name }) || found.any({ t => t.name == name }) { continue }
+            found.push(CursorTheme {
+                label: name.replace("_", " ").replace("-", " ")
+                name: name.clone()
+                installed: true
+                note: .None
+                preview: cursor_preview(path)
+            })
+        }
+    }
+    found.sort_by { (a: CursorTheme, b: CursorTheme) -> std.Ordering => a.label.lower().cmp(b.label.lower()) }
+    themes.append_move(found)
+    themes
+}
+
+/// Runs `gsettings` and returns its output on success. NixOS has neither a guaranteed `gsettings`
+/// command nor a common place for schemas, so the Nix package installs a small file with the paths
+/// of both.
+fn gsettings(args: [str]) -> Option<str> needs { Host } {
+    let program = "gsettings"
+    let env: Vec<(str, str)> = []
+    if shipped_file("nix-paths", "nix-paths") is .Some(file) {
+        for line in (read(file) ?? "").lines() {
+            if after(line, "gsettings=") is .Some(path) { program = path.clone() }
+            if after(line, "schemas=") is .Some(dir) {
+                let dirs = if std.sys.Env.var_non_empty("GSETTINGS_SCHEMA_DIR") is .Some(mine) { "$mine:$dir" } else { dir.clone() }
+                env.push(("GSETTINGS_SCHEMA_DIR", dirs))
+            }
+        }
+    }
+    if (Run { argv: with_args([program], args), env }).output() is .Some((text, ok)) {
+        if ok { return .Some(text.clone()) }
+    }
+    .None
+}
+
+pub fn current_cursor_theme() -> Option<str> needs { Host } {
+    if gsettings(["get", "org.gnome.desktop.interface", "cursor-theme"]) is .Some(value) {
+        let name = value.trim().trim_matches("'")
+        if !name.is_empty() { return .Some(name) }
+    }
+    for line in (read(join(data_home(), "icons/default/index.theme")) ?? "").lines() {
+        if cut(line, "=") is .Some((key, name)) {
+            if key.trim_end() == "Inherits" { return .Some(name.trim()) }
+        }
+    }
+    std.sys.Env.var("XCURSOR_THEME")
+}
+
+// ---------------------------------------------------------------------------
+// Applying
+// ---------------------------------------------------------------------------
+
+/// Installs the theme if needed (user-level, no root) and applies it with every mechanism the
+/// current desktop understands.
+pub fn apply_cursor(theme: str) needs { Host } fails { Failure } {
+    if !valid_name(theme) { fail Failure { message: "invalid theme name ${std.text.fmt_quoted(theme)}" } }
+    if find_cursor_theme(theme) is .Some(path) {
+        log("$theme is already installed at $path")
+    } else {
+        install_builtin(theme)?
+    }
+
+    // Before the settings below: desktops load the cursor as soon as they change.
+    let reselected_after_link = false
+    if find_cursor_theme(theme) is .Some(path) {
+        let linked = try link_for_xcursor(theme, path, join(home(), ".icons"))
+        match linked {
+            .Ok(.Some(link)) => {
+                log("Linked $link to $path so X11 apps can find it")
+                // Setting the same value again sends no change signal.
+                reselected_after_link = current_cursor_theme() == .Some(theme.clone())
+            }
+            .Ok(.None) => ()
+            .Err(e) => log("⚠ X11 desktops such as Cinnamon may not find $theme: $e")
+        }
+    }
+
+    let applied = apply_to_desktops(theme)
+    let env_dir = join(config_home(), "environment.d")
+    applied.push(if apply_to_files(theme, env_dir) {
+        "XCursor default + GTK settings.ini + login environment"
+    } else {
+        "some config files (see warnings)"
+    })
+    // Newly started apps in this session inherit the theme too.
+    let assignment = "XCURSOR_THEME=$theme"
+    if run_quiet(["dbus-update-activation-environment", "--systemd", assignment.clone()])
+        || run_quiet(["systemctl", "--user", "set-environment", assignment]) {
+        applied.push("current session environment")
+    }
+
+    log("Cursor theme $theme applied via: ${std.text.join(applied, ", ")}")
+    for (file, value) in env_cursor_overrides([env_dir, "/etc/environment.d", "/run/environment.d", "/usr/lib/environment.d"]) {
+        if value != theme {
+            log("⚠ $file sets XCURSOR_THEME=$value and is read after ours, so it wins at login. Remove that line to use $theme.")
+        }
+    }
+    log(if cursor_needs_relogin() {
+        "COSMIC loads the cursor theme only when you log in: log out and back in to see it everywhere."
+    } else {
+        "Restart open apps to pick up the new cursor."
+    })
+    if reselected_after_link {
+        log("$theme was already selected but couldn't be found before: log out and back in if the cursor doesn't change.")
+    }
+}
+
+/// Gets a built-in theme onto the disk.
+fn install_builtin(theme: str) needs { Host } fails { Failure } {
+    let .Some(builtin) = builtins().find({ c => c.name == theme }) else {
+        fail Failure { message: "$theme is not installed and Toolbox doesn't ship it" }
+    }
+    let icons = join(data_home(), "icons")
+    match builtin.source {
+        .Bibata => {
+            let archive = download_cursor(theme, "$BIBATA_RELEASE/$theme.tar.xz", join(xdg_dir("XDG_CACHE_HOME", ".cache"), APP_ID))?
+            defer discard(archive)
+            install_cursor_archive(theme, archive, icons)?
+        }
+        .Bundled => {
+            let .Some(archive) = bundled_cursor_file("$theme.tar.xz") else {
+                fail Failure { message: "$theme.tar.xz is missing; reinstall Toolbox with `sudo make install`" }
+            }
+            install_cursor_archive(theme, archive, icons)?
+        }
+    }
+}
+
+/// Tells the running desktop. Returns the ones that took the theme.
+fn apply_to_desktops(theme: str) -> Vec<str> needs { Host } {
+    let applied: Vec<str> = []
+    for (schema, label) in [
+        ("org.gnome.desktop.interface", "GNOME/GTK settings"),
+        ("org.cinnamon.desktop.interface", "Cinnamon"),
+        ("org.mate.peripherals-mouse", "MATE"),
+    ] {
+        if gsettings(["set", schema.clone(), "cursor-theme", theme.clone()]) is .Some(_) { applied.push(label.clone()) }
+    }
+    if has_cmd("plasma-apply-cursortheme") && run_quiet(["plasma-apply-cursortheme", theme.clone()]) {
+        applied.push("KDE Plasma")
+    }
+    if has_cmd("xfconf-query") && run_quiet([
+        "xfconf-query", "-c", "xsettings", "-p", "/Gtk/CursorThemeName", "-n", "-t", "string", "-s", theme.clone(),
+    ]) {
+        applied.push("Xfce")
+    }
+    let size = std.sys.Env.var("XCURSOR_SIZE") ?? "24"
+    if std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") is .Some(_)
+        && run_quiet(["hyprctl", "setcursor", theme.clone(), size.clone()]) {
+        applied.push("Hyprland (live)")
+    }
+    if std.sys.Env.var("SWAYSOCK") is .Some(_)
+        && run_quiet(["swaymsg", "seat", "*", "xcursor_theme", theme.clone(), size]) {
+        applied.push("Sway (live)")
+    }
+    applied
+}
+
+/// File-based fallbacks understood by X11, XWayland, GTK and most compositors. Returns whether all
+/// of them could be written.
+fn apply_to_files(theme: str, env_dir: str) -> bool needs { Host } {
+    let ok = true
+    for path in [join(data_home(), "icons/default/index.theme"), join(home(), ".icons/default/index.theme")] {
+        // Cinnamon's Themes settings writes this header as `[icon theme]`.
+        if (try set_ini_key(path, "Icon Theme", true, "Inherits", theme)) is .Err(e) {
+            log("⚠ could not write $e")
+            ok = false
+        }
+    }
+    for gtk in ["gtk-3.0", "gtk-4.0"] {
+        let path = join(config_home(), "$gtk/settings.ini")
+        if (try set_ini_key(path, "Settings", false, "gtk-cursor-theme-name", theme)) is .Err(e) {
+            log("⚠ could not write $e")
+            ok = false
+        }
+    }
+    // The name used by early builds.
+    discard(join(env_dir, "90-linux-toolbox-cursor.conf"))
+    if (try write_file(join(env_dir, CURSOR_ENV_FILE), "XCURSOR_THEME=$theme\n")) is .Err(e) {
+        log("⚠ could not write $e")
+        ok = false
+    }
+    ok
+}
+
+/// libXcursor on Debian, Ubuntu and Mint only searches `~/.icons` and `/usr/share/icons`, and
+/// silently falls back to the default theme otherwise. Links a theme installed anywhere else into
+/// `dot_icons` and returns the new link; `None` means it could already be found. Never replaces
+/// existing files.
+fn link_for_xcursor(theme: str, installed: str, dot_icons: str) -> Option<str> needs { std.sys.Fs } fails { Failure } {
+    let dir = parent(installed) ?? "/"
+    if dir == dot_icons || dir == "/usr/share/icons" { return .None }
+    let link = join(dot_icons, theme)
+    if is_dir(join(link, "cursors")) { return .None }
+    if taken(link) { fail Failure { message: "$link exists but has no cursors; remove it and try again" } }
+    try {
+        std.sys.Fs.make_dir_all(dot_icons)?
+        std.sys.Fs.symlink(installed, link)?
+    } catch { e => fail Failure.io("could not create $link", e) }
+    .Some(link)
+}
+
+/// Sorts after the usual `NN-name.conf` files so it wins over stale settings.
+const CURSOR_ENV_FILE: str = "zz-linux-toolbox-cursor.conf"
+
+/// Desktops whose compositor reads `XCURSOR_THEME` only at startup.
+pub fn cursor_needs_relogin() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").upper().contains("COSMIC")
+}
+
+/// environment.d files that sort after ours and set XCURSOR_THEME. systemd applies every
+/// directory's files in one name-sorted pass.
+fn env_cursor_overrides(dirs: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let hits: Vec<(str, str)> = []
+    for dir in dirs {
+        for name in names_in(dir) ?? [] {
+            if !name.ends_with(".conf") || name <= CURSOR_ENV_FILE { continue }
+            let path = join(dir, name)
+            let value: Option<str> = .None
+            for line in (read(path) ?? "").lines() {
+                if after(line.trim(), "XCURSOR_THEME=") is .Some(v) { value = .Some(unquoted(v)) }
+            }
+            if value is .Some(v) { hits.push((path, v.clone())) }
+        }
+    }
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Installing
+// ---------------------------------------------------------------------------
+
+/// Downloads a release archive into `cache` and returns its path.
+fn download_cursor(theme: str, url: str, cache: str) -> str needs { Host } fails { Failure } {
+    try { std.sys.Fs.make_dir_all(cache)? } catch { e => fail Failure.io("could not create $cache", e) }
+    let archive = join(cache, "$theme.tar.xz")
+    log("Downloading $theme…")
+    if has_cmd("curl") {
+        run_streamed(["curl", "-fL", "--retry", "2", "--silent", "--show-error", "-o", archive.clone(), url.clone()])?
+    } else if has_cmd("wget") {
+        run_streamed(["wget", "-q", "-O", archive.clone(), url.clone()])?
+    } else {
+        fail Failure { message: "curl or wget is required to download cursor themes" }
+    }
+    archive
+}
+
+/// Checks a `.tar.xz` holding `<theme>/...`, extracts it into a staging directory and moves the
+/// theme into `icons`.
+fn install_cursor_archive(theme: str, archive: str, icons: str) needs { Host } fails { Failure } {
+    verify_archive(theme, archive)?
+    let staging = join(icons, ".$theme.staging")
+    discard(staging)
+    try { std.sys.Fs.make_dir_all(staging)? } catch { e => fail Failure.io("could not create $staging", e) }
+    defer discard(staging)
+    run_streamed(["tar", "-xJf", archive.clone(), "-C", staging.clone(), "--no-same-owner"])?
+    let extracted = join(staging, theme)
+    if !is_dir(join(extracted, "cursors")) {
+        fail Failure { message: "archive did not contain $theme/cursors" }
+    }
+    let dest = join(icons, theme)
+    discard(dest)
+    try { std.sys.Fs.rename(extracted, dest)? } catch { e => fail Failure.io("could not create $dest", e) }
+    log("Installed $theme to $dest")
+}
+
+fn leaves_theme(path: str) -> bool { path.starts_with("/") || path.split("/").any({ part => part == ".." }) }
+
+/// Every entry must live under `<theme>/`, with no absolute paths, no `..` and no symlinks that
+/// point outside the theme.
+fn verify_archive(theme: str, archive: str) needs { std.sys.Env, std.sys.Process } fails { Failure } {
+    let unreadable = Failure { message: "could not read the downloaded archive" }
+    let .Some(names) = capture(["tar", "-tJf", archive.clone()]) else { fail unreadable }
+    for name in names.lines() {
+        let inside = name == theme || name.starts_with("$theme/")
+        if !inside || leaves_theme(name) {
+            fail Failure { message: "refusing unsafe archive entry ${std.text.fmt_quoted(name)}" }
+        }
+    }
+    let .Some(verbose) = capture(["tar", "-tvJf", archive.clone()]) else { fail unreadable }
+    for line in verbose.lines() {
+        if !line.starts_with("l") { continue }
+        if cut_last(line, " -> ") is .Some((_, link)) {
+            if leaves_theme(link) { fail Failure { message: "refusing archive symlink to ${std.text.fmt_quoted(link)}" } }
+        }
+    }
+}
+
+/// Sets `key=value` inside every `[section]`, preserving everything else in the file. `any_case`
+/// also accepts section headers that differ only in case.
+fn set_ini_key(path: str, section: str, any_case: bool, key: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = "[$section]"
+    let entry = "$key=$value\n"
+    let out = ""
+    let in_section = false
+    let seen = false
+    let done = false
+    for line in (read(path) ?? "").lines() {
+        let t = line.trim()
+        if t.starts_with("[") {
+            if in_section && !done {
+                out.push(entry)
+                done = true
+            }
+            in_section = t == header || any_case && t.eq_ignore_ascii_case(header)
+            seen = seen || in_section
+        } else if in_section && t.contains("=") && t.split("=")[0].trim() == key {
+            out.push(entry)
+            done = true
+            continue
+        }
+        out.push("$line\n")
+    }
+    if !done {
+        if !seen {
+            if !out.is_empty() && !out.ends_with("\n\n") { out.push("\n") }
+            out.push("$header\n")
+        }
+        out.push(entry)
+    }
+    write_file(path, out)?
+}

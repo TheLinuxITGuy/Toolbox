@@ -1,0 +1,110 @@
+/// Which distribution this is, and the package-manager command lines for it.
+namespace toolbox
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Family { Arch, Debian, Fedora, NixOS }
+
+const APT_OPTS: [str; 6] = [
+    "-o", "DPkg::Lock::Timeout=120",
+    "-o", "Dpkg::Options::=--force-confdef",
+    "-o", "Dpkg::Options::=--force-confold",
+]
+
+/// Reads `ID` then `ID_LIKE` from os-release; falls back to probing for a package manager binary.
+pub fn Family.detect() -> Option<Family> needs { std.sys.Env, std.sys.Fs } {
+    let text = read("/etc/os-release") ?? read("/usr/lib/os-release") ?? ""
+    if Family.from_os_release(text) is .Some(fam) { return .Some(fam) }
+    if has_cmd("pacman") { return .Some(.Arch) }
+    if has_cmd("apt-get") { return .Some(.Debian) }
+    if has_cmd("dnf") { return .Some(.Fedora) }
+    .None
+}
+
+pub fn Family.from_os_release(text: str) -> Option<Family> {
+    for key in ["ID=", "ID_LIKE="] {
+        for line in text.lines() {
+            if after(line, key) is .Some(value) {
+                for id in unquoted(value).split_whitespace() {
+                    if Family.from_os_id(id) is .Some(fam) { return .Some(fam) }
+                }
+                break
+            }
+        }
+    }
+    .None
+}
+
+fn Family.from_os_id(id: str) -> Option<Family> {
+    match id {
+        "arch" | "archarm" | "manjaro" | "endeavouros" | "cachyos" | "garuda" | "artix" => .Some(.Arch)
+        "debian" | "ubuntu" | "linuxmint" | "pop" | "elementary" | "zorin" | "raspbian" => .Some(.Debian)
+        "fedora" | "rhel" | "centos" | "nobara" | "ultramarine" => .Some(.Fedora)
+        "nixos" => .Some(.NixOS)
+        _ => .None
+    }
+}
+
+pub fn Family.name(f: Family) -> str {
+    match f {
+        .Arch => "Arch Linux family"
+        .Debian => "Debian / Ubuntu family"
+        .Fedora => "Fedora family"
+        .NixOS => "NixOS"
+    }
+}
+
+/// Prefix used for per-distro package overrides in the CSV (`arch:foo`).
+pub fn Family.key(f: Family) -> str {
+    match f {
+        .Arch => "arch"
+        .Debian => "debian"
+        .Fedora => "fedora"
+        .NixOS => "nixos"
+    }
+}
+
+pub fn Family.manager(f: Family) -> str {
+    match f {
+        .Arch => "pacman"
+        .Debian => "apt"
+        .Fedora => "dnf"
+        .NixOS => "nixpkgs"
+    }
+}
+
+/// `argv` followed by `more`.
+pub fn with_args(argv: [str], more: [str]) -> Vec<str> {
+    let all = argv.to_vec()
+    for word in more { all.push(word.clone()) }
+    all
+}
+
+pub fn Family.install_argv(f: Family, pkgs: [str]) -> Vec<str> {
+    match f {
+        .Arch => with_args(["pacman", "-S", "--needed", "--noconfirm"], pkgs)
+        .Debian => with_args(with_args(["apt-get", "install", "-y"], APT_OPTS), pkgs)
+        .Fedora => with_args(["dnf", "install", "-y"], pkgs)
+        .NixOS => [] // see nixos.blood
+    }
+}
+
+pub fn Family.remove_argv(f: Family, pkgs: [str]) -> Vec<str> {
+    match f {
+        .Arch => with_args(["pacman", "-Rns", "--noconfirm"], pkgs)
+        .Debian => with_args(with_args(["apt-get", "remove", "-y"], APT_OPTS), pkgs)
+        .Fedora => with_args(["dnf", "remove", "-y"], pkgs)
+        .NixOS => [] // see nixos.blood
+    }
+}
+
+/// Refreshes apt's package lists.
+pub fn apt_update_argv() -> Vec<str> { with_args(["apt-get", "update"], APT_OPTS[0..2]) }
+
+pub fn Family.upgrade_argvs(f: Family) -> Vec<Vec<str>> {
+    match f {
+        .Arch => [["pacman", "-Syu", "--noconfirm"].to_vec()].to_vec()
+        .Debian => [apt_update_argv(), with_args(["apt-get", "full-upgrade", "-y"], APT_OPTS)].to_vec()
+        .Fedora => [["dnf", "upgrade", "-y", "--refresh"].to_vec()].to_vec()
+        .NixOS => [] // see nixos.blood
+    }
+}

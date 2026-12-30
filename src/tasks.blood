@@ -1,0 +1,136 @@
+/// What can be queued, and what the background work reports about it.
+namespace toolbox
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Action { Install, Remove }
+
+pub fn Action.verb(a: Action) -> str { if a is .Install { "Install" } else { "Remove" } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FlatpakScope { System, User }
+
+pub fn FlatpakScope.flag(s: FlatpakScope) -> str { if s is .System { "--system" } else { "--user" } }
+
+@derive(Eq, Show, std.Json)
+pub enum Task {
+    Native { action: Action, label: str, packages: Vec<str> }
+    Flatpak { action: Action, label: str, id: str }
+    Cursor { theme: str }
+    UpgradeSystem
+    UpdateFlatpaks
+    Clean { what: Cleanup }
+}
+
+pub fn Task.title(t: Task) -> str {
+    match t {
+        .Native { action, label, .. } => "${action.verb()} $label (system package)"
+        .Flatpak { action, label, .. } => "${action.verb()} $label (Flatpak)"
+        .Cursor { theme } => "Set cursor theme: $theme"
+        .UpgradeSystem => "Update all system packages"
+        .UpdateFlatpaks => "Update all Flatpaks"
+        .Clean { what } => "Clean up: ${what.label()}"
+    }
+}
+
+pub fn Task.needs_root(t: Task, scope: FlatpakScope) -> bool {
+    match t {
+        .Native { .. } | .UpgradeSystem => true
+        .Flatpak { .. } | .UpdateFlatpaks => scope is .System
+        .Clean { what } => scope is .System || what != .FlatpakRuntimes
+        .Cursor { .. } => false
+    }
+}
+
+/// Queue order: system updates run first, then Flatpak updates, then everything else in the order
+/// the user chose (sorts are stable), and cleanup last, so it also gets what the run itself leaves
+/// behind.
+pub fn Task.run_priority(t: Task) -> u64 {
+    match t {
+        .UpgradeSystem => 0
+        .UpdateFlatpaks => 1
+        .Clean { .. } => 3
+        _ => 2
+    }
+}
+
+pub fn sort_queue(mut queue: Vec<Task>) {
+    queue.sort_by { (a: Task, b: Task) -> std.Ordering => a.run_priority().cmp(b.run_priority()) }
+}
+
+pub fn Task.is_flatpak(t: Task) -> bool { t is .Flatpak { .. } | .UpdateFlatpaks }
+
+/// Two tasks that act on the same thing; queueing one replaces the other.
+pub fn Task.conflicts(a: Task, b: Task) -> bool {
+    match (a, b) {
+        (.Native { packages: x, .. }, .Native { packages: y, .. }) => x == y
+        (.Flatpak { id: x, .. }, .Flatpak { id: y, .. }) => x == y
+        (.Cursor { .. }, .Cursor { .. }) => true
+        _ => a == b
+    }
+}
+
+/// The queued action for these native packages.
+pub fn Task.native_action(t: Task, pkgs: Vec<str>) -> Option<Action> {
+    if t is .Native { action, packages, .. } { if packages == pkgs { return .Some(action) } }
+    .None
+}
+
+pub fn Task.flatpak_action(t: Task, flatpak: str) -> Option<Action> {
+    if t is .Flatpak { action, id, .. } { if id == flatpak { return .Some(action) } }
+    .None
+}
+
+/// Adjacent tasks that pass this test are merged into one transaction.
+pub fn Task.batches_with(a: Task, b: Task) -> bool {
+    match (a, b) {
+        (.Native { action: x, .. }, .Native { action: y, .. }) => x == y
+        (.Flatpak { action: x, .. }, .Flatpak { action: y, .. }) => x == y
+        _ => false
+    }
+}
+
+pub fn Task.names(t: Task) -> Vec<str> {
+    match t {
+        .Native { packages, .. } => packages.clone()
+        .Flatpak { id, .. } => [id.clone()].to_vec()
+        _ => []
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum StepState {
+    Pending
+    Running
+    Done
+    Failed { why: str }
+    Skipped
+}
+
+/// What the background work reports to the window, one JSON value per line of its output.
+@derive(std.Json)
+pub enum Event {
+    Log { line: str }
+    Step { index: u64, state: StepState }
+    /// The run waits to hear whether it may go on with the next step.
+    Ready
+    Finished { cancelled: bool }
+    Scanned { scan: SystemScan }
+    Cleanup { items: Vec<CleanupItem> }
+}
+
+pub fn Event.send(e: Event) needs { std.sys.Stdio } { say(std.json.encode(e)) }
+
+pub fn log(line: str) needs { std.sys.Stdio } { Event.send(.Log { line: line.clone() }) }
+
+/// Runs an unprivileged program, streaming its stdout and stderr into the log.
+pub fn run_streamed(argv: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    log("$$ ${std.text.join(argv, " ")}")
+    let program = argv[0].clone()
+    let exit = try {
+        let child = std.sys.spawn_io((Run { argv: argv.clone() }).command(), streams(.Capture, .MergeStdout))?
+        let lines = Lines {}
+        while lines.next(mut child) is .Some(line) { if !line.is_empty() { log(line) } }
+        std.sys.IoChild.wait(move child)?
+    } catch { std.sys.IoError { kind, .. } => fail Failure { message: "cannot run $program: ${kind.message()}" } }
+    check_exit(program, exit)?
+}

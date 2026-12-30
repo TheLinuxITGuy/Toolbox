@@ -1,0 +1,151 @@
+namespace toolbox
+
+/// What nixos-generate-config writes, with traps around the real list.
+const CONFIG: str = r#"# imports = [ ./fake.nix ];
+{ config, pkgs, ... }:
+
+let
+  text = ''
+    imports = [ ${"]"} ''${x} ];
+  '';
+  noise = foldl' f { } [ "imports = [" ];
+in
+{
+  imports =
+    [ # Include the results of the hardware scan. ]
+      ./hardware-configuration.nix
+    ];
+  home-manager.users.me = { imports = [ ./home.nix ]; };
+  networking.hostName = "café"; /* imports = [ ]; */
+}
+"#
+
+fn add(name: str) -> Edit { Edit.Add { names: [name.clone()] } }
+
+test "module round trips" {
+    let set = sorted(["vlc", "kdePackages.kate", "7zz", "with", "programs.steam", FLATPAK])
+    let text = render_module(set)
+    assert text.contains("    pkgs.kdePackages.kate\n")
+    assert text.contains("    pkgs.\"7zz\"\n")
+    assert text.contains("    pkgs.\"with\"\n")
+    assert text.contains("  programs.steam.enable = true;\n")
+    assert text.contains("  services.flatpak.enable = true;\n")
+    assert parse_module(text) == .Some(set)
+    assert parse_module(render_module([])) == .Some([])
+    assert parse_module(text.replace("pkgs.vlc", "pkgs.vlc # mine")) == .None
+}
+
+fn numbers(profile: str, in_use: Vec<str>) -> Vec<u64> needs { std.sys.Fs } {
+    removable(generations(profile), in_use).map { g => g.number }
+}
+
+test "generations in use are kept" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("toolbox-generations")?
+        defer std.r#test.TempDir.close(move tmp)?
+        for n in 1..=12u64 { std.sys.Fs.symlink("/nix/store/$n", tmp.join("system-$n-link")?)? }
+        std.sys.Fs.symlink("system-12-link", tmp.join("system")?)?
+        std.sys.Fs.symlink("/nix/store/x", tmp.join("system-profiles")?)?
+        let profile = tmp.join("system")?
+        assert numbers(profile, ["/nix/store/12"]) == [1, 2, 3, 4, 5, 6, 7]
+        // Rolled back to 3 and booted from 1.
+        assert numbers(profile, ["/nix/store/3", "/nix/store/1"]) == [2, 4, 5, 6, 7]
+        let all = generations(profile)
+        for i in 0..8u64 { std.sys.Fs.remove(all[i].link)? }
+        assert numbers(profile, []).is_empty()
+        restore_generations(all)?
+        assert generations(profile) == all
+    }
+}
+
+test "only package names are accepted" {
+    for ok in ["vlc", "kdePackages.kate", "7zz", "programs.steam"] { assert valid_attr(ok) }
+    for bad in ["", "a..b", "libstdc++6:i386", "x@y", "services.openssh", "programs.steam.package"] {
+        assert !valid_attr(bad)
+    }
+}
+
+test "import is added to the right list" {
+    assert !imports_module(CONFIG)
+    let new = add_import(CONFIG) ?? ""
+    assert new == CONFIG.replace(
+        "      ./hardware-configuration.nix\n",
+        "      ./hardware-configuration.nix\n      ./linux-toolbox.nix\n",
+    )
+    assert imports_module(new)
+    assert add_import("{ imports = [ ./a.nix ]; }") == .Some("{ imports = [ ./a.nix  ./linux-toolbox.nix ]; }")
+    assert !imports_module("{ } # ./linux-toolbox.nix")
+}
+
+test "unclear imports are left alone" {
+    for text in [
+        "{ }",
+        "{ imports = map f [ ./a.nix ]; }",
+        "let a = { imports = [ ]; }; in { imports = [ ]; }",
+        "{ imports = [ ./a.nix",
+        "{ imports =",
+    ] {
+        assert add_import(text) == .None
+    }
+}
+
+test "failed build restores the configuration" {
+    provide { Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("toolbox-nixos")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path()
+        let config = join(dir, "configuration.nix")
+        let module = join(dir, MODULE)
+        write_file(config, CONFIG)?
+        let boom = Failure { message: "boom" }
+        let failed = try change(dir, add("nope")) { _ => .Err(boom.clone()) }
+        assert failed == .Err(Failure { message: "boom. Your configuration was put back as it was" })
+        assert read(config) == .Some(CONFIG)
+        assert read(module) == .None
+
+        let steps: Vec<str> = []
+        change(dir, add("vlc")) { action =>
+            steps.push(action.clone())
+            .Ok(())
+        }?
+        assert steps == ["build", "switch"]
+        assert read(join(dir, BACKUP)) == .Some(CONFIG)
+        let good = read(module) ?? ""
+        assert parse_module(good) == .Some(["vlc"])
+
+        // A later failure goes back to the last good state, import included.
+        assert (try change(dir, add("nope")) { _ => .Err(boom.clone()) }) is .Err(_)
+        assert read(module) == .Some(good)
+        assert imports_module(read(config) ?? "")
+
+        // Once built, the files describe the running system and stay.
+        assert (try change(dir, add("mpv")) { a => if a == "build" { .Ok(()) } else { .Err(boom.clone()) } }) is .Err(_)
+        assert nixos_names(module) == ["mpv", "vlc"]
+
+        // Only what Toolbox added can be removed.
+        assert (try change(dir, Edit.Remove { names: ["htop"] }) { _ => .Ok(()) }) is .Err(_)
+        change(dir, Edit.Remove { names: ["mpv"] }) { _ => .Ok(()) }?
+        assert nixos_names(module) == ["vlc"]
+    }
+}
+
+fn nixos_names(module: str) -> Vec<str> needs { std.sys.Fs } { parse_module(read(module) ?? "") ?? [] }
+
+test "flakes and hand edits are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("toolbox-refuse")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path()
+        write_file(join(dir, "configuration.nix"), CONFIG)?
+        write_file(join(dir, MODULE), "{ }")?
+        let rebuilt = false
+        let edited = try change(dir, add("vlc")) { _ => rebuilt = true; .Ok(()) }
+        assert edited is .Err(e) && e.message.contains("edited by hand")
+        std.sys.Fs.remove(join(dir, MODULE))?
+        write_file(join(dir, "flake.nix"), "{ }")?
+        let flake = try change(dir, add("vlc")) { _ => rebuilt = true; .Ok(()) }
+        assert flake is .Err(e) && e.message.contains("flake")
+        assert !rebuilt
+        assert read(join(dir, "configuration.nix")) == .Some(CONFIG)
+    }
+}

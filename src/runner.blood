@@ -1,0 +1,211 @@
+/// Runs the queue. This is a process of its own, so the window never waits for it: tasks come in
+/// on stdin, events go out on stdout. Before each step it asks for permission to go on, which is
+/// how "Stop" works. Closing the window ends its input, and that means "stop" too.
+namespace toolbox
+
+const FLATHUB_URL: str = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+
+/// What the window sends first, as one line of JSON.
+@derive(std.Json)
+pub struct RunRequest {
+    tasks: Vec<Task>
+    family: Option<Family>
+    scope: FlatpakScope
+}
+
+/// The window's answers to `Event.Ready`.
+pub const GO: str = "go"
+pub const STOP: str = "stop"
+
+/// The next line of standard input, or nothing at its end.
+pub struct Input {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Input.line(mut i: Input) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let all = i.buf.view_of()
+        if all.find_index({ b => b == '\n' }) is .Some(end) {
+            let line = std.text.from_utf8_lossy(i.buf.view_range(0, end))
+            i.buf.consume(end + 1)
+            return .Some(line)
+        }
+        let more = try { std.sys.Stdio.read_in(mut i.buf)? } catch { std.sys.IoError { .. } => 0 }
+        if more == 0 { return .None }
+    }
+}
+
+/// Entry point of the background process that runs the queue.
+pub fn run_main() -> u8 needs { Host } {
+    std.sys.Process.ignore_sigpipe()
+    let input = Input {}
+    let request = try { std.json.decode<RunRequest>(input.line() ?? "")? } catch {
+        std.json.Bad { .. } => {
+            log("The list of tasks didn't arrive.")
+            Event.send(.Finished { cancelled: true })
+            return 1
+        }
+    }
+    let nixos = request.family == .Some(.NixOS)
+    let runner = Runner { family: request.family, scope: request.scope, flatpak_ready: false }
+    // The administrator helper, if there is one.
+    let helper: Vec<Helper> = Vec.new_linear()
+    let cancelled = runner.run(mut helper, request.tasks, mut input)
+    std.Vec.drain_with(move helper) { move h => h.close() }
+    if nixos && revive_password_prompt() {
+        log("Restarted COSMIC's password prompt, which the rebuild had disconnected.")
+    }
+    Event.send(.Finished { cancelled })
+    0
+}
+
+struct Runner {
+    family: Option<Family>
+    scope: FlatpakScope
+    flatpak_ready: bool
+}
+
+/// Whether the user still wants the next step.
+fn may_go_on(mut input: Input) -> bool needs { std.sys.Stdio } {
+    Event.send(.Ready)
+    input.line() == .Some(GO)
+}
+
+fn step(index: u64, state: StepState) needs { std.sys.Stdio } {
+    Event.send(.Step { index, state: state.clone() })
+}
+
+fn Runner.run(mut r: Runner, mut helper: Vec<Helper>, tasks: Vec<Task>, mut input: Input) -> bool needs { Host } {
+    let scope = r.scope
+    let flatpak_missing = tasks.any({ t => t.is_flatpak() }) && !has_cmd("flatpak")
+    if flatpak_missing || tasks.any({ t => t.needs_root(scope) }) {
+        log("Requesting administrator access (one prompt covers the whole queue)…")
+        if r.family == .Some(.NixOS) {
+            if pkexec_hint() is .Some(hint) { log(hint) }
+            // For a rebuild that was done outside Toolbox.
+            let _ = revive_password_prompt()
+        }
+        try { helper.push_linear(Helper.start()?) } catch {
+            std.sys.IoError { kind, .. } => log("Could not start pkexec: ${kind.message()}. Is polkit installed?")
+        }
+    }
+
+    let i = 0u64
+    while i < tasks.len() {
+        if !may_go_on(mut input) {
+            log("Stopped by user; remaining steps skipped.")
+            for j in i..tasks.len() { step(j, .Skipped) }
+            return true
+        }
+        let end = i + 1
+        while end < tasks.len() && tasks[i].batches_with(tasks[end]) { end += 1 }
+        for j in i..end {
+            step(j, .Running)
+            log("▶ ${tasks[j].title()}")
+        }
+        if (try r.exec(mut helper, tasks[i..end])) is .Err(e) {
+            // Retrying a batch one by one is pointless once root access is gone.
+            if end - i > 1 && (!tasks[i].needs_root(scope) || !helper.is_empty_linear()) {
+                log("Batch failed ($e); retrying items one by one…")
+                let stopped = false
+                for j in i..end {
+                    stopped = stopped || !may_go_on(mut input)
+                    if stopped {
+                        step(j, .Skipped)
+                    } else if (try r.exec(mut helper, tasks[j..j + 1])) is .Err(e) {
+                        step(j, .Failed { why: e.message.clone() })
+                    } else {
+                        step(j, .Done)
+                    }
+                }
+                if stopped {
+                    for j in end..tasks.len() { step(j, .Skipped) }
+                    return true
+                }
+            } else {
+                log("✖ $e")
+                for j in i..end { step(j, .Failed { why: e.message.clone() }) }
+            }
+        } else {
+            for j in i..end { step(j, .Done) }
+        }
+        i = end
+    }
+    false
+}
+
+fn Runner.exec(mut r: Runner, mut helper: Vec<Helper>, group: [Task]) needs { Host } fails { Failure } {
+    let names: Vec<str> = []
+    for task in group { names.append_move(task.names()) }
+    match group[0] {
+        .Native { action, .. } => r.root(mut helper, if action is .Install { "install" } else { "remove" }, names)?
+        .Flatpak { action, .. } => {
+            r.ensure_flatpak(mut helper)?
+            match (r.scope, action) {
+                (.System, .Install) => r.root(mut helper, "flatpak-install", names)?
+                (.System, .Remove) => r.root(mut helper, "flatpak-remove", names)?
+                (.User, .Install) => run_streamed(flatpak_install_argv(.User, names))?
+                (.User, .Remove) => run_streamed(flatpak_remove_argv(.User, names))?
+            }
+        }
+        .UpgradeSystem => r.root(mut helper, "upgrade", [])?
+        .UpdateFlatpaks => {
+            r.ensure_flatpak(mut helper)?
+            if r.scope is .System {
+                r.root(mut helper, "flatpak-update", [])?
+            } else {
+                run_streamed(flatpak_update_argv(.User))?
+            }
+        }
+        .Clean { what } => {
+            if what is .FlatpakRuntimes && r.scope is .User {
+                run_streamed(flatpak_unused_argv(.User))?
+            } else {
+                r.root(mut helper, what.verb(), [])?
+            }
+        }
+        .Cursor { theme } => apply_cursor(theme)?
+    }
+}
+
+pub fn flatpak_install_argv(scope: FlatpakScope, ids: [str]) -> Vec<str> {
+    with_args(["flatpak", "install", scope.flag(), "-y", "--noninteractive", "--or-update", "flathub"], ids)
+}
+
+pub fn flatpak_remove_argv(scope: FlatpakScope, ids: [str]) -> Vec<str> {
+    with_args(["flatpak", "uninstall", scope.flag(), "-y", "--noninteractive"], ids)
+}
+
+pub fn flatpak_update_argv(scope: FlatpakScope) -> Vec<str> {
+    ["flatpak", "update", scope.flag(), "-y", "--noninteractive"]
+}
+
+pub fn flathub_argv(scope: FlatpakScope) -> Vec<str> {
+    ["flatpak", "remote-add", scope.flag(), "--if-not-exists", "flathub", FLATHUB_URL]
+}
+
+fn Runner.ensure_flatpak(mut r: Runner, mut helper: Vec<Helper>) needs { Host } fails { Failure } {
+    if r.flatpak_ready { return }
+    if r.scope is .System || !has_cmd("flatpak") { r.root(mut helper, "flatpak-setup", [])? }
+    if r.scope is .User { run_streamed(flathub_argv(.User))? }
+    r.flatpak_ready = true
+}
+
+/// Sends one request to the administrator helper and waits for it to finish.
+fn Runner.root(mut r: Runner, mut helper: Vec<Helper>, verb: str, names: Vec<str>) needs { Host } fails { Failure } {
+    if r.family is .None && (verb == "install" || verb == "remove" || verb == "upgrade") {
+        fail Failure { message: "unsupported distribution: no pacman, apt, dnf or NixOS found" }
+    }
+    let h = try { helper.pop_linear()? } catch {
+        NotFound {} => fail Failure { message: "administrator access is not available (authentication was cancelled or pkexec is missing)" }
+    }
+    let line = verb.clone()
+    for name in names { line.push(" $name") }
+    let answer = h.request(line)
+    if answer is .Some(_) { helper.push_linear(move h) } else { h.close() }
+    match answer {
+        .Some("") => ()
+        .Some(why) => fail Failure { message: why.clone() }
+        .None => fail Failure { message: "administrator helper exited (authentication cancelled or denied)" }
+    }
+}

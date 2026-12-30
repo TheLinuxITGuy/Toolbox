@@ -1,0 +1,52 @@
+/// Looks at the system: installed packages, Flatpaks and cursor themes. Runs in a process of its
+/// own, so the window never waits for it.
+namespace toolbox
+
+@derive(std.Json)
+pub struct SystemScan {
+    native: Vec<str> = []
+    /// NixOS only: commands the system provides, however they got there.
+    nix_commands: Vec<str> = []
+    flatpaks: Vec<str> = []
+    flatpak_available: bool = false
+    cursors: Vec<CursorTheme> = []
+    current_cursor: Option<str> = .None
+    /// Theme this login session started with (what COSMIC is showing).
+    session_cursor: Option<str> = .None
+}
+
+pub const SCAN_FLAG: str = "--scan"
+pub const CLEANUP_FLAG: str = "--scan-cleanup"
+pub const RUN_FLAG: str = "--run"
+
+pub fn scan_main(fam: Option<Family>) -> u8 needs { Host } {
+    let flatpaks = capture(["flatpak", "list", "--app", "--columns=application"])
+    let scan = SystemScan {
+        native: scan_native(fam)
+        nix_commands: if fam == .Some(.NixOS) { nixos_commands() } else { [] }
+        flatpak_available: flatpaks is .Some(_) || has_cmd("flatpak")
+        flatpaks: (flatpaks ?? "").lines()
+        cursors: discover_cursors()
+        current_cursor: current_cursor_theme()
+        session_cursor: std.sys.Env.var_non_empty("XCURSOR_THEME")
+    }
+    Event.send(.Scanned { scan })
+    0
+}
+
+fn scan_native(fam: Option<Family>) -> Vec<str> needs { Host } {
+    let .Some(fam) = fam else { return [] }
+    match fam {
+        .Arch => (capture(["pacman", "-Qq"]) ?? "").lines()
+        .Fedora => (capture(["rpm", "-qa", "--qf", "%{NAME}\n"]) ?? "").lines()
+        .Debian => {
+            let list = capture(["dpkg-query", "-W", "--showformat=$${db:Status-Status} $${Package}\n"]) ?? ""
+            let installed: Vec<str> = []
+            for line in list.lines() {
+                if after(line, "installed ") is .Some(name) { installed.push(name.clone()) }
+            }
+            installed
+        }
+        .NixOS => nixos_managed()
+    }
+}

@@ -1,0 +1,92 @@
+namespace toolbox
+
+fn app(label: str) -> Task {
+    Task.Flatpak { action: .Install, label: label.clone(), id: "org.example.$label" }
+}
+
+test "updates run first" {
+    let queue: Vec<Task> = [.Clean { what: .Logs }, app("A"), .UpdateFlatpaks, app("B"), .UpgradeSystem]
+    sort_queue(mut queue)
+    assert queue == [.UpgradeSystem, .UpdateFlatpaks, app("A"), app("B"), .Clean { what: .Logs }]
+}
+
+test "only the same action is batched" {
+    let remove = Task.Flatpak { action: .Remove, label: "A", id: "org.example.A" }
+    let native = Task.Native { action: .Install, label: "A", packages: ["a"] }
+    assert app("A").batches_with(app("B"))
+    assert !app("A").batches_with(remove)
+    assert !app("A").batches_with(native)
+    assert !Task.UpgradeSystem.batches_with(.UpgradeSystem)
+    assert app("A").conflicts(remove)
+    assert !app("A").conflicts(native)
+}
+
+test "root is asked for only when needed" {
+    assert !app("A").needs_root(.User)
+    assert app("A").needs_root(.System)
+    assert Task.Clean { what: .Logs }.needs_root(.User)
+    assert !Task.Clean { what: .FlatpakRuntimes }.needs_root(.User)
+    assert !Task.Cursor { theme: "Breeze" }.needs_root(.System)
+}
+
+test "a run request survives the trip to the worker" {
+    let request = RunRequest {
+        tasks: [app("Ünï \"quoted\""), .Clean { what: .NixStore }, .Cursor { theme: "Breeze" }]
+        family: .Some(.Debian)
+        scope: .User
+    }
+    let text = std.json.encode(request)
+    assert !text.contains("\n")
+    let back = std.json.decode<RunRequest>(text)?
+    assert back.tasks == request.tasks
+    assert back.family == .Some(.Debian)
+    assert back.scope is .User
+}
+
+test "the helper refuses what the window would never ask" {
+    assert (try check_request("install", ["vlc"])) is .Ok(_)
+    assert (try check_request("upgrade", [])) is .Ok(_)
+    assert (try check_request("install", ["a;rm"])) is .Err(_)
+    assert (try check_request("install", ["--root=/"])) is .Err(_)
+    assert (try check_request("install", [])) is .Err(_)
+    assert (try check_request("upgrade", ["vlc"])) is .Err(_)
+}
+
+/// The states each step went through, and whether the run says it was stopped.
+fn play(tasks: Vec<Task>, answers: str) -> (Vec<(u64, StepState)>, bool) needs { Host, std.sys.Stdio.CaptureControl } {
+    let request = RunRequest { tasks: tasks.clone(), family: .None, scope: .User }
+    std.sys.Stdio.Capture.feed_text("${std.json.encode(request)}\n$answers")
+    let _ = run_main()
+    let steps: Vec<(u64, StepState)> = []
+    let cancelled = false
+    for line in (std.sys.Stdio.Capture.stdout_text() ?? "").lines() {
+        let event = try { std.json.decode<Event>(line)? } catch { std.json.Bad { .. } => continue }
+        match event {
+            .Step { index, state } => steps.push((index, state.clone()))
+            .Finished { cancelled: c } => cancelled = c
+            _ => ()
+        }
+    }
+    (steps, cancelled)
+}
+
+test "a stopped run skips what is left" {
+    provide { Quiet } {
+        let bad: Task = .Cursor { theme: "no such theme" }
+        let (steps, cancelled) = play([bad.clone(), bad.clone(), bad], "go\nstop\n")
+        assert cancelled
+        assert steps.len() == 4
+        assert steps[0] == (0, .Running)
+        assert steps[1].1 is .Failed { .. }
+        assert steps[2] == (1, .Skipped)
+        assert steps[3] == (2, .Skipped)
+    }
+}
+
+test "closing the window stops the run too" {
+    provide { Quiet } {
+        let (steps, cancelled) = play([.Cursor { theme: "no such theme" }], "")
+        assert cancelled
+        assert steps == [(0, .Skipped)]
+    }
+}

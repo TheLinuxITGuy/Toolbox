@@ -1,0 +1,13 @@
+/// The Linux IT Guy Toolbox: queue app installs, removals, updates and cursor themes, then run
+/// them in one batch.
+Package {
+    name: "toolbox"
+    version: "2.0.0"
+    toolchain: "0.0.26"
+    src: "src"
+    entry: "toolbox.main"
+    deps: [
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

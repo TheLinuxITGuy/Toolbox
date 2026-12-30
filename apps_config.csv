@@ -16,7 +16,7 @@
 # Fields containing commas must be "quoted".
 Category,Label,Package Name,Flatpak ID,Exec Name,Notes
 Browsers,Brave Browser,,com.brave.Browser,brave,
-Browsers,Brave Origin,brave-origin,,brave-origin,Light privacy-focused browser (adds Brave's repo; not in Arch's own repos)
+Browsers,Brave Origin,brave-origin,,brave-origin,
 Browsers,Firefox,firefox,,firefox,
 Browsers,Google Chrome,,com.google.Chrome,google-chrome,
 Browsers,LibreWolf,,io.gitlab.librewolf-community,librewolf,

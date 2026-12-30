@@ -220,7 +220,7 @@ fn app_row(mut v: ui.View<Msg>, l: Look, a: App, n: u64) {
             if a.scan is .Some(scan) { if scan.zen is .Some(program) { run.push(program.clone()) } }
             let queued: Option<Action> = .None
             for t in a.queue { if t is .Zen { action } { queued = .Some(action) } }
-            source_controls(mut v, l, "zen", "Own script", a.zen_presence(), queued, .Zen { action: .Install }, .Zen { action: .Remove }, run)
+            source_controls(mut v, l, "zen", "tarball", a.zen_presence(), queued, .Zen { action: .Install }, .Zen { action: .Remove }, run)
             v.rect("between-zen", ui.Box { w: px(1.0), h: px(18.0), style: l.line })
         }
         if app.flatpak is .Some(id) {

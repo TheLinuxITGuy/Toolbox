@@ -27,7 +27,7 @@ pub fn Task.title(t: Task) -> str {
     match t {
         .Native { action, label, .. } => "${action.verb()} $label (system package)"
         .Flatpak { action, label, .. } => "${action.verb()} $label (Flatpak)"
-        .Zen { action } => "${action.verb()} Zen (own script)"
+        .Zen { action } => "${action.verb()} Zen (tarball)"
         .Cursor { theme } => "Set cursor theme: $theme"
         .UpgradeSystem => "Update all system packages"
         .UpdateFlatpaks => "Update all Flatpaks"

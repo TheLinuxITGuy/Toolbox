@@ -52,3 +52,10 @@ test "bad rows are reported with their line" {
     assert parse_catalog("Name\nx\n", .Some(.Arch), mut missing).is_empty()
     assert missing.len() == 1
 }
+
+test "the outdated Brave Origin note is hidden" {
+    let quiet: Vec<str> = []
+    let text = "Label,Package Name,Notes\nBrave Origin,brave-origin,Light privacy-focused browser (needs Brave's repo)\nOther,other,Mine\n"
+    let apps = parse_catalog(text, .Some(.Debian), mut quiet)
+    assert apps.map({ a => a.notes.clone() }) == ["", "Mine"]
+}

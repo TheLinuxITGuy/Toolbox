@@ -184,7 +184,7 @@ Running apps usually need a restart to pick up the new cursor. **COSMIC** reads 
 >[!NOTE]
 > - Only flatpaks can be installed with Silverblue
 > - Optional packages may not be in all default repositories
-> - Zen is offered as a Flatpak and, except on NixOS, with [its own script](https://github.com/zen-browser/updates-server/blob/main/install.sh), which installs it for your user only
+> - Zen is offered as a Flatpak and, except on NixOS, as a tarball from [its own script](https://github.com/zen-browser/updates-server/blob/main/install.sh), which installs it for your user only
 > - On Debian, Ubuntu, Mint and Fedora, Brave Origin is installed with [Brave's own script](https://brave.com/origin/linux/), which adds Brave's package repository
 
 ## Star History

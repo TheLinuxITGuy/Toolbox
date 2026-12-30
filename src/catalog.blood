@@ -19,6 +19,10 @@ pub fn AppEntry.matches(a: AppEntry, needle: str) -> bool {
     needle.is_empty() || a.haystack.contains(needle)
 }
 
+/// A note from the list that shipped with Toolbox 1. It is in many people's own copy of the list
+/// and no longer true, so it isn't shown.
+const OLD_BRAVE_NOTE: str = "Light privacy-focused browser (needs Brave's repo)"
+
 pub struct Catalog {
     apps: Vec<AppEntry>
     source: str
@@ -141,6 +145,7 @@ pub fn parse_catalog(text: str, fam: Option<Family>, mut warnings: Vec<str>) -> 
         let category = field(rec, cols.category)
         if category.is_empty() { category = "Other" }
         let notes = field(rec, cols.notes)
+        if notes == OLD_BRAVE_NOTE { notes = "" }
         let exec = if fam is .Some(f) { std.text.join(resolve_packages(field(rec, cols.exec), f), " ") } else { "" }
         apps.push(AppEntry {
             haystack: "$label $category $notes".lower()

@@ -89,6 +89,14 @@ jobs:
           test -f /usr/share/applications/linux-toolbox.desktop || test -f /usr/local/share/applications/linux-toolbox.desktop
           sudo -H -u tester /usr/local/bin/linux-toolbox --scan | grep -q '"Scanned"'
 
+      - name: Install Brave Origin with Brave's script
+        if: matrix.distro != 'Arch'
+        run: |
+          # The helper answers on its output; its own exit status is always 0.
+          echo 'install brave-origin' | /usr/local/bin/linux-toolbox --privileged-helper | tee /tmp/brave.log
+          grep -q 'TOOLBOX-STEP-DONE ok' /tmp/brave.log
+          command -v brave-origin
+
   nix:
     name: nix build
     runs-on: ubuntu-latest

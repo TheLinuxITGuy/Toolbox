@@ -184,6 +184,7 @@ Running apps usually need a restart to pick up the new cursor. **COSMIC** reads 
 >[!NOTE]
 > - Only flatpaks can be installed with Silverblue
 > - Optional packages may not be in all default repositories
+> - On Debian, Ubuntu, Mint and Fedora, Brave Origin is installed with [Brave's own script](https://brave.com/origin/linux/), which adds Brave's package repository
 
 ## Star History
 

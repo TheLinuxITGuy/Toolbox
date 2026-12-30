@@ -41,7 +41,8 @@ fn Helper.close(move h: Helper) needs { std.sys.Process } {
 }
 
 /// Entry point when the program is started as `pkexec linux-toolbox --privileged-helper`. Accepts
-/// only a fixed set of verbs with validated names; never runs a shell.
+/// only a fixed set of verbs with validated names. The one shell command it runs is fixed text, see
+/// `BRAVE_ORIGIN_INSTALL`.
 pub fn helper_main() -> u8 needs { Host } {
     if std.os.current_euid() != .Some(0) {
         std.sys.Stdio.eprintln("$HELPER_FLAG must be started as root through pkexec")
@@ -92,8 +93,14 @@ fn helper_request(fam: Family, verb: str, names: Vec<str>, mut apt_fresh: bool) 
         "remove" if fam is .NixOS => nixos_remove(names)?
         "upgrade" if fam is .NixOS => nixos_upgrade()?
         "install" => {
-            refresh_apt(fam, mut apt_fresh)
-            run_root(fam.install_argv(names))?
+            let scripted = names.any({ n => has_own_script(fam, n) })
+            let packaged = names.filter { n => !has_own_script(fam, n) }
+            if scripted && !has_cmd("curl") { packaged.push("curl") }
+            if !packaged.is_empty() {
+                refresh_apt(fam, mut apt_fresh)
+                run_root(fam.install_argv(packaged))?
+            }
+            if scripted { run_root(["sh", "-c", BRAVE_ORIGIN_INSTALL])? }
         }
         "remove" => run_root(fam.remove_argv(names))?
         "upgrade" => {
@@ -116,6 +123,17 @@ fn helper_request(fam: Family, verb: str, names: Vec<str>, mut apt_fresh: bool) 
         "flatpak-update" => run_root(flatpak_update_argv(.System))?
         _ => fail Failure { message: "unknown request ${std.text.fmt_quoted(verb)}" }
     }
+}
+
+/// Brave's own installer (https://brave.com/origin/linux/), which adds Brave's package repository
+/// and installs Brave Origin from it. It is downloaded completely before it runs, so a failed
+/// download is a failed step; in `curl ... | sh` it would look like a success.
+const BRAVE_ORIGIN_INSTALL: str = "script=$$(curl -fsS https://dl.brave.com/install.sh) && FLAVOR=origin sh -c \"$$script\""
+
+/// Whether a package comes from its maker's install script, because the distribution doesn't have
+/// it. On Arch that script needs an AUR helper, and those refuse to run as root.
+pub fn has_own_script(fam: Family, name: str) -> bool {
+    name == "brave-origin" && (fam is .Debian || fam is .Fedora)
 }
 
 /// Updates apt's package lists once per run.
